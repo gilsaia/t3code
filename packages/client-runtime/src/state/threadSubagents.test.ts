@@ -27,6 +27,7 @@ import {
   hasAnyThreadSubagents,
   indexConnectedDelegatedChildren,
   makeDelegatedEnvironmentShellAuthoritySelector,
+  mergeExcludedDelegatedScopedKeys,
   normalizeExcludedDelegatedKeys,
   ratchetKnownDelegatedSnapshots,
   resolveDelegatedProviderDriver,
@@ -2556,6 +2557,242 @@ describe("sidebar cross-machine delegated tree helpers", () => {
         connectedEnvironmentIds: connectedEnvs,
         environmentShellAuthority: { removedScopedKeys: new Set([soleChildKey]) },
         authoritativeSnapshot: twoChildrenSnapshot,
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: false,
+      badgeCount: 1,
+    });
+  });
+
+  it("keeps warm-resumed retained 'live' projections provisional until stream synchronization and active parent run catch-up complete", () => {
+    const connectedEnvs = new Set([macEnv]);
+    const newRunId = RunId.make("parent-run-2");
+    const oldRun = run("parent-run-1", "completed");
+    const newRun = run("parent-run-2", "running");
+    const runningParent = makePresentedShell(macEnv, {
+      id: parentId,
+      status: "running",
+      activeRunId: newRunId,
+      latestRunId: newRunId,
+      runningSubagentCount: 1,
+    });
+
+    let knownByKey: ReadonlyMap<string, AuthoritativeDelegatedSnapshot> = new Map();
+
+    // 1. Warm resume holds retained detailStatus === "live" while detailSynchronized === false.
+    const warmUnsyncedEmpty = resolveDelegatedTreeSnapshotAuthority({
+      detailStatus: "live",
+      detailSynchronized: false,
+      parentFresh: true,
+      count: 0,
+      activeCount: 0,
+      parentThread: runningParent,
+      projection: { runs: [oldRun] },
+    });
+    expect(warmUnsyncedEmpty).toEqual({ authoritative: false, loading: true });
+
+    const warmUnsyncedWithOldRow = resolveDelegatedTreeSnapshotAuthority({
+      detailStatus: "live",
+      detailSynchronized: false,
+      parentFresh: true,
+      count: 1,
+      activeCount: 0,
+      parentThread: runningParent,
+      projection: { runs: [oldRun] },
+    });
+    expect(warmUnsyncedWithOldRow).toEqual({ authoritative: false, loading: false });
+
+    knownByKey = updateKnownDelegatedSnapshot(knownByKey, parentKey, {
+      count: 0,
+      activeCount: 0,
+      signature: "",
+      childKeys: [],
+      rawConnectedSignature: "",
+      parentSignalSignature: buildParentDelegatedSignalSignature(runningParent, connectedEnvs),
+      ...warmUnsyncedEmpty,
+    });
+    expect(knownByKey.has(parentKey)).toBe(false);
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: runningParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        authoritativeSnapshot: knownByKey.get(parentKey),
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: true,
+      badgeCount: 1,
+    });
+
+    // 2. Even if detailSynchronized is true, a projection missing the parent's activeRunId stays provisional.
+    const laggingBehindNewRun = resolveDelegatedTreeSnapshotAuthority({
+      detailStatus: "live",
+      detailSynchronized: true,
+      parentFresh: true,
+      count: 0,
+      activeCount: 0,
+      parentThread: runningParent,
+      projection: { runs: [oldRun] },
+    });
+    expect(laggingBehindNewRun).toEqual({ authoritative: false, loading: true });
+
+    // 3. Once synchronized and caught up to parent-run-2, the snapshot commits authoritatively.
+    const caughtUp = resolveDelegatedTreeSnapshotAuthority({
+      detailStatus: "live",
+      detailSynchronized: true,
+      parentFresh: true,
+      count: 1,
+      activeCount: 1,
+      parentThread: runningParent,
+      projection: { runs: [oldRun, newRun] },
+    });
+    expect(caughtUp).toEqual({ authoritative: true, loading: false });
+  });
+
+  it("permanently prunes archived keys across removedAt clearing while keeping temporary hidden keys reversible and reusing pre-normalized sets", () => {
+    const connectedEnvs = new Set([macEnv, linuxEnv]);
+    const idleParent = makePresentedShell(macEnv, {
+      id: parentId,
+      status: "idle",
+      runningSubagentCount: 0,
+    });
+    const archivedChildId = ThreadId.make("delta-removed-child");
+    const archivedChildKey = scopedThreadKey(scopeThreadRef(linuxEnv, archivedChildId));
+    const archivedChildShell = makePresentedShell(linuxEnv, {
+      id: archivedChildId,
+      status: "idle",
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+
+    let knownByKey: ReadonlyMap<string, AuthoritativeDelegatedSnapshot> = new Map([
+      [
+        parentKey,
+        {
+          count: 1,
+          activeCount: 0,
+          signature: archivedChildKey,
+          childKeys: [archivedChildKey],
+          rawConnectedSignature: buildConnectedDelegatedSignature(
+            [archivedChildShell],
+            connectedEnvs,
+          ),
+          parentSignalSignature: buildParentDelegatedSignalSignature(idleParent, connectedEnvs),
+        },
+      ],
+    ]);
+
+    // Step 1: Child is archived via thread.removed (`removedAt` populated) -> permanently pruned from knownByKey.
+    const duringRemovalSet = mergeExcludedDelegatedScopedKeys(new Set([archivedChildKey]));
+    knownByKey = ratchetKnownDelegatedSnapshots({
+      current: knownByKey,
+      threadByKey: new Map([[parentKey, idleParent]]),
+      connectedByParent: new Map(),
+      connectedEnvironmentIds: connectedEnvs,
+      permanentlyRemovedScopedKeys: duringRemovalSet,
+    });
+    expect(knownByKey.get(parentKey)).toMatchObject({
+      count: 0,
+      activeCount: 0,
+      signature: "",
+      childKeys: [],
+    });
+
+    // Step 2: Authoritative shell refresh clears `removedAt` -> badge stays 0 (does not resurrect to 1).
+    const afterRefreshEmptySet = mergeExcludedDelegatedScopedKeys(new Set<string>());
+    knownByKey = ratchetKnownDelegatedSnapshots({
+      current: knownByKey,
+      threadByKey: new Map([[parentKey, idleParent]]),
+      connectedByParent: new Map(),
+      connectedEnvironmentIds: connectedEnvs,
+      permanentlyRemovedScopedKeys: afterRefreshEmptySet,
+    });
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        excludedScopedKeys: afterRefreshEmptySet,
+        authoritativeSnapshot: knownByKey.get(parentKey),
+      }),
+    ).toEqual({
+      canExpand: false,
+      hasActive: false,
+      badgeCount: 0,
+    });
+
+    // Step 3: Positive evidence later (unarchived live child shell reappears) restores badge 1.
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [archivedChildShell],
+        connectedEnvironmentIds: connectedEnvs,
+        excludedScopedKeys: afterRefreshEmptySet,
+        authoritativeSnapshot: knownByKey.get(parentKey),
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: false,
+      badgeCount: 1,
+    });
+
+    // Step 4: Temporary hiddenThreadKeys mask disclosure without permanently pruning knownByKey.
+    const hiddenChildId = ThreadId.make("tag-hidden-child");
+    const hiddenChildKey = scopedThreadKey(scopeThreadRef(linuxEnv, hiddenChildId));
+    let hiddenKnownByKey: ReadonlyMap<string, AuthoritativeDelegatedSnapshot> = new Map([
+      [
+        parentKey,
+        {
+          count: 1,
+          activeCount: 0,
+          signature: hiddenChildKey,
+          childKeys: [hiddenChildKey],
+          rawConnectedSignature: "",
+          parentSignalSignature: buildParentDelegatedSignalSignature(idleParent, connectedEnvs),
+        },
+      ],
+    ]);
+    const temporaryHiddenExclusions = mergeExcludedDelegatedScopedKeys(
+      afterRefreshEmptySet,
+      new Set([threadKey({ environmentId: linuxEnv, threadId: hiddenChildId })]),
+    );
+    // Repeated normalization/merging reuses the exact pre-normalized Set reference without rebuilding.
+    expect(mergeExcludedDelegatedScopedKeys(temporaryHiddenExclusions)).toBe(
+      temporaryHiddenExclusions,
+    );
+    expect(normalizeExcludedDelegatedKeys(temporaryHiddenExclusions)).toBe(
+      temporaryHiddenExclusions,
+    );
+
+    hiddenKnownByKey = ratchetKnownDelegatedSnapshots({
+      current: hiddenKnownByKey,
+      threadByKey: new Map([[parentKey, idleParent]]),
+      connectedByParent: new Map(),
+      connectedEnvironmentIds: connectedEnvs,
+      permanentlyRemovedScopedKeys: afterRefreshEmptySet,
+    });
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        excludedScopedKeys: temporaryHiddenExclusions,
+        authoritativeSnapshot: hiddenKnownByKey.get(parentKey),
+      }),
+    ).toEqual({
+      canExpand: false,
+      hasActive: false,
+      badgeCount: 0,
+    });
+    // Clearing temporary hidden keys immediately restores disclosure count 1.
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        excludedScopedKeys: afterRefreshEmptySet,
+        authoritativeSnapshot: hiddenKnownByKey.get(parentKey),
       }),
     ).toEqual({
       canExpand: true,

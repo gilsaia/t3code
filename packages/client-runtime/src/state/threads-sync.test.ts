@@ -140,6 +140,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   readonly httpSnapshots?: readonly ThreadSnapshotLoadResult[];
   /** The test sends the completion marker itself instead of the fake server sending it first. */
   readonly completionMarker?: boolean;
+  readonly initialConnectionState?: SupervisorConnectionState;
   readonly resumeCache?: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]>;
   readonly loadCached?: ReturnType<Persistence.EnvironmentCacheStore["Service"]["loadThread"]>;
   readonly saveThread?: Persistence.EnvironmentCacheStore["Service"]["saveThread"];
@@ -169,7 +170,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   const backgroundSaves = yield* Ref.make<ReadonlyArray<OrchestrationV2ThreadDetailSnapshot>>([]);
   const removedThreads = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
   const supervisorState = yield* SubscriptionRef.make<SupervisorConnectionState>(
-    AVAILABLE_CONNECTION_STATE,
+    options?.initialConnectionState ?? AVAILABLE_CONNECTION_STATE,
   );
   const streamFrom = (queue: Queue.Queue<TestThreadInput>) =>
     Stream.fromQueue(queue).pipe(
@@ -2802,5 +2803,60 @@ describe("EnvironmentThreads", () => {
       expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(2);
       expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE + 4);
     }),
+  );
+
+  it.effect(
+    "marks warm-resumed retained 'live' state unsynchronized until the new subscription completes catch-up",
+    () =>
+      Effect.gen(function* () {
+        const resumeCache: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]> = {
+          snapshot: undefined,
+          owner: undefined,
+        };
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const first = yield* makeHarness({
+              httpSnapshot: {
+                _tag: "present",
+                snapshot: {
+                  projection: BASE_PROJECTION,
+                  snapshotSequence: CACHED_SNAPSHOT_SEQUENCE,
+                },
+              },
+              resumeCache,
+            });
+            const settled = yield* awaitThreadState(
+              first.observed,
+              (value) => value.status === "live" && value.synchronized === true,
+            );
+            expect(settled.synchronized).toBe(true);
+          }),
+        );
+
+        const connectedState: SupervisorConnectionState = {
+          ...AVAILABLE_CONNECTION_STATE,
+          desired: true,
+          phase: "connected",
+        };
+        const warm = yield* makeHarness({
+          resumeCache,
+          completionMarker: true,
+          initialConnectionState: connectedState,
+        });
+        yield* SubscriptionRef.changes(warm.subscriptionCount).pipe(
+          Stream.filter((count) => count >= 1),
+          Stream.runHead,
+        );
+        const beforeSync = yield* SubscriptionRef.get(warm.threadState);
+        expect(beforeSync.status).toBe("live");
+        expect(beforeSync.synchronized).toBe(false);
+
+        yield* Queue.offer(warm.inputs, synchronized());
+        const afterSync = yield* awaitThreadState(
+          warm.observed,
+          (value) => value.status === "live" && value.synchronized === true,
+        );
+        expect(afterSync.synchronized).toBe(true);
+      }),
   );
 });

@@ -1425,27 +1425,51 @@ export function indexConnectedDelegatedChildren(
   return byParent;
 }
 
+const EMPTY_NORMALIZED_EXCLUDED_KEYS: ReadonlySet<string> = new Set();
+const NORMALIZED_EXCLUDED_KEY_SETS = new WeakSet<ReadonlySet<string>>();
+NORMALIZED_EXCLUDED_KEY_SETS.add(EMPTY_NORMALIZED_EXCLUDED_KEYS);
+
+function markNormalizedExcludedSet(set: ReadonlySet<string>): ReadonlySet<string> {
+  NORMALIZED_EXCLUDED_KEY_SETS.add(set);
+  return set;
+}
+
+function isReadonlySet(value: Iterable<string>): value is ReadonlySet<string> {
+  return value instanceof Set;
+}
+
 export function collectArchivedDelegatedChildKeys(
   threads: ReadonlyArray<EnvironmentThreadShell>,
 ): ReadonlySet<string> {
-  const archived = new Set<string>();
+  let archived: Set<string> | null = null;
   for (const thread of threads) {
     if (thread.archivedAt === null && thread.deletedAt === null) continue;
     if (thread.lineage.sideChat === true) continue;
     if (thread.delegatedFrom != null || thread.lineage.relationshipToParent === "subagent") {
+      archived ??= new Set();
       archived.add(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)));
     }
   }
-  return archived;
+  return archived === null ? EMPTY_NORMALIZED_EXCLUDED_KEYS : markNormalizedExcludedSet(archived);
 }
-
-const EMPTY_NORMALIZED_EXCLUDED_KEYS: ReadonlySet<string> = new Set();
 
 /**
  * Normalizes keys from either `threadKey` (`environmentId\0threadId`) or `scopedThreadKey`
  * (`environmentId:threadId`) into `scopedThreadKey` format.
  */
 export function normalizeExcludedDelegatedKeys(keys: Iterable<string>): ReadonlySet<string> {
+  if (isReadonlySet(keys)) {
+    if (keys.size === 0) return EMPTY_NORMALIZED_EXCLUDED_KEYS;
+    if (NORMALIZED_EXCLUDED_KEY_SETS.has(keys)) return keys;
+    let hasNullByteKey = false;
+    for (const key of keys) {
+      if (key.includes("\u0000")) {
+        hasNullByteKey = true;
+        break;
+      }
+    }
+    if (!hasNullByteKey) return markNormalizedExcludedSet(keys);
+  }
   const normalized = new Set<string>();
   for (const key of keys) {
     if (key.includes("\u0000")) {
@@ -1454,15 +1478,30 @@ export function normalizeExcludedDelegatedKeys(keys: Iterable<string>): Readonly
       normalized.add(key);
     }
   }
-  return normalized;
+  return normalized.size === 0
+    ? EMPTY_NORMALIZED_EXCLUDED_KEYS
+    : markNormalizedExcludedSet(normalized);
 }
 
 export function mergeExcludedDelegatedScopedKeys(
   ...sources: ReadonlyArray<Iterable<string> | undefined>
 ): ReadonlySet<string> {
+  let singleSource: Iterable<string> | null = null;
+  let nonEmptyCount = 0;
+  for (const source of sources) {
+    if (source === undefined) continue;
+    if (isReadonlySet(source) && source.size === 0) continue;
+    singleSource = source;
+    nonEmptyCount += 1;
+  }
+  if (nonEmptyCount === 0) return EMPTY_NORMALIZED_EXCLUDED_KEYS;
+  if (nonEmptyCount === 1 && singleSource !== null) {
+    return normalizeExcludedDelegatedKeys(singleSource);
+  }
   let merged: Set<string> | null = null;
   for (const source of sources) {
     if (source === undefined) continue;
+    if (isReadonlySet(source) && source.size === 0) continue;
     for (const key of source) {
       merged ??= new Set();
       if (key.includes("\u0000")) {
@@ -1472,7 +1511,7 @@ export function mergeExcludedDelegatedScopedKeys(
       }
     }
   }
-  return merged ?? EMPTY_NORMALIZED_EXCLUDED_KEYS;
+  return merged === null ? EMPTY_NORMALIZED_EXCLUDED_KEYS : markNormalizedExcludedSet(merged);
 }
 
 export interface DelegatedEnvironmentShellAuthorityEntry {
@@ -1559,7 +1598,13 @@ export function deriveDelegatedEnvironmentShellAuthority(
       olderSettledBeforeMs,
     });
   }
-  return { removedScopedKeys, liveEnvironments };
+  return {
+    removedScopedKeys:
+      removedScopedKeys.size === 0
+        ? EMPTY_NORMALIZED_EXCLUDED_KEYS
+        : markNormalizedExcludedSet(removedScopedKeys),
+    liveEnvironments,
+  };
 }
 
 interface CachedEnvironmentShellAuthority {
@@ -1685,7 +1730,9 @@ export function makeDelegatedEnvironmentShellAuthoritySelector() {
       previousAuthority !== null &&
       readonlySetsEqual(previousAuthority.removedScopedKeys, candidateRemovedKeys)
         ? previousAuthority.removedScopedKeys
-        : candidateRemovedKeys;
+        : candidateRemovedKeys.size === 0
+          ? EMPTY_NORMALIZED_EXCLUDED_KEYS
+          : markNormalizedExcludedSet(candidateRemovedKeys);
 
     if (
       previousAuthority !== null &&
@@ -1835,24 +1882,53 @@ export function buildParentDelegatedSignalSignature(
 }
 
 /**
- * While a parent is connected, only synchronized (`"live"` / `"deleted"`) detail streams may
- * commit authoritative snapshots; `"cached"` and `"synchronizing"` projections display
- * provisionally while keeping the live subscription mounted.
+ * While a parent is connected, only synchronized (`"live"` with an active synchronized stream, or
+ * `"deleted"`) detail streams whose runs have caught up to the parent's active delegation signal
+ * may commit authoritative snapshots; `"cached"`, `"synchronizing"`, and unsynchronized warm-resume
+ * `"live"` projections display provisionally while keeping the live subscription mounted.
  */
 export function resolveDelegatedTreeSnapshotAuthority(input: {
   readonly detailStatus: EnvironmentThreadStatus;
+  readonly detailSynchronized?: boolean | undefined;
   readonly parentFresh: boolean;
   readonly count: number;
+  readonly activeCount?: number | undefined;
+  readonly parentThread?: ParentDelegatedSignalThread | null | undefined;
+  readonly projection?: Pick<Projection, "runs"> | null | undefined;
 }): {
   readonly authoritative: boolean;
   readonly loading: boolean;
 } {
-  const authoritative =
-    !input.parentFresh || input.detailStatus === "live" || input.detailStatus === "deleted";
-  return {
-    authoritative,
-    loading: !authoritative && input.count === 0,
-  };
+  if (!input.parentFresh || input.detailStatus === "deleted") {
+    return { authoritative: true, loading: false };
+  }
+  const streamSynchronized = input.detailStatus === "live" && input.detailSynchronized !== false;
+  if (!streamSynchronized) {
+    return { authoritative: false, loading: input.count === 0 };
+  }
+  const activeCount = input.activeCount ?? 0;
+  const parent = input.parentThread;
+  if (activeCount === 0 && parent != null) {
+    const parentSignalsActiveWork =
+      (parent.runningSubagentCount ?? 0) > 0 ||
+      parent.pendingBackgroundTasks.some((task) => task.kind === "subagent") ||
+      parent.remoteWorking === true;
+    const expectedParentRunId =
+      parent.runtime?.activeRunId ??
+      parent.source?.activeRunId ??
+      parent.latestRun?.runId ??
+      parent.source?.latestRunId ??
+      null;
+    if (
+      parentSignalsActiveWork &&
+      expectedParentRunId !== null &&
+      (input.projection == null ||
+        !input.projection.runs.some((run) => run.id === expectedParentRunId))
+    ) {
+      return { authoritative: false, loading: input.count === 0 };
+    }
+  }
+  return { authoritative: true, loading: false };
 }
 
 export interface AuthoritativeDelegatedSnapshot {
@@ -1930,44 +2006,83 @@ export function updateKnownDelegatedSnapshot(
 }
 
 /**
- * Ratchets settled online snapshots down to the idle parent signature once a lagging parent shell
- * clears its running count, so a later subagent spawn (`0 -> 1`) in the same run invalidates it.
+ * Permanently prunes explicitly archived/removed child keys from remembered snapshots (so clearing
+ * `removedAt` on a later shell refresh never resurrects an archived child) and ratchets settled
+ * online snapshots down to the idle parent signature once a lagging parent shell clears to 0.
  */
 export function ratchetKnownDelegatedSnapshots(input: {
   readonly current: ReadonlyMap<string, AuthoritativeDelegatedSnapshot>;
   readonly threadByKey: ReadonlyMap<string, ParentDelegatedSignalThread>;
   readonly connectedByParent: ReadonlyMap<string, ReadonlyArray<EnvironmentThreadShell>>;
   readonly connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
+  readonly permanentlyRemovedScopedKeys?: ReadonlySet<string> | undefined;
 }): ReadonlyMap<string, AuthoritativeDelegatedSnapshot> {
   if (input.current.size === 0) return input.current;
+  const removedKeys = mergeExcludedDelegatedScopedKeys(input.permanentlyRemovedScopedKeys);
   let next: Map<string, AuthoritativeDelegatedSnapshot> | null = null;
   for (const [key, known] of input.current) {
-    if (
-      known.activeCount !== 0 ||
-      known.parentSignalSignature === undefined ||
-      known.parentSignalSignature === IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE ||
-      known.parentSignalSignature.startsWith("0|")
-    ) {
-      continue;
+    let working = known;
+    if (removedKeys.size > 0) {
+      const knownKeys =
+        working.childKeys !== undefined
+          ? working.childKeys
+          : working.signature.length > 0
+            ? working.signature.split("|")
+            : undefined;
+      if (knownKeys !== undefined && knownKeys.some((childKey) => removedKeys.has(childKey))) {
+        const prunedChildKeys = knownKeys.filter((childKey) => !removedKeys.has(childKey));
+        const prunedCount = prunedChildKeys.length;
+        const prunedActiveCount = Math.min(working.activeCount, prunedCount);
+        const visibleConnected = (input.connectedByParent.get(key) ?? []).filter(
+          (child) =>
+            child.archivedAt === null &&
+            child.deletedAt === null &&
+            child.lineage.sideChat !== true &&
+            !removedKeys.has(scopedThreadKey(scopeThreadRef(child.environmentId, child.id))),
+        );
+        working = {
+          ...working,
+          count: prunedCount,
+          activeCount: prunedActiveCount,
+          signature: prunedChildKeys.join("|"),
+          childKeys: prunedChildKeys,
+          rawConnectedSignature:
+            prunedActiveCount === 0
+              ? buildConnectedDelegatedSignature(visibleConnected, input.connectedEnvironmentIds)
+              : working.rawConnectedSignature,
+        };
+      }
     }
-    const thread = input.threadByKey.get(key);
-    if (thread === undefined) continue;
+
     if (
-      buildParentDelegatedSignalSignature(thread, input.connectedEnvironmentIds) !==
-      IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE
+      working.activeCount === 0 &&
+      working.parentSignalSignature !== undefined &&
+      working.parentSignalSignature !== IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE &&
+      !working.parentSignalSignature.startsWith("0|")
     ) {
-      continue;
+      const thread = input.threadByKey.get(key);
+      if (
+        thread !== undefined &&
+        buildParentDelegatedSignalSignature(thread, input.connectedEnvironmentIds) ===
+          IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE
+      ) {
+        const rawConnected = buildConnectedDelegatedSignature(
+          input.connectedByParent.get(key) ?? [],
+          input.connectedEnvironmentIds,
+        );
+        if (rawConnected === working.rawConnectedSignature) {
+          working = {
+            ...working,
+            parentSignalSignature: IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE,
+          };
+        }
+      }
     }
-    const rawConnected = buildConnectedDelegatedSignature(
-      input.connectedByParent.get(key) ?? [],
-      input.connectedEnvironmentIds,
-    );
-    if (rawConnected !== known.rawConnectedSignature) continue;
-    next ??= new Map(input.current);
-    next.set(key, {
-      ...known,
-      parentSignalSignature: IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE,
-    });
+
+    if (working !== known) {
+      next ??= new Map(input.current);
+      next.set(key, working);
+    }
   }
   return next ?? input.current;
 }

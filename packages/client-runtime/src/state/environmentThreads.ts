@@ -298,6 +298,7 @@ function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadStat
         : statusWithoutLiveData(value.data),
     error: Option.none(),
     history: { ...value.history, loading: false, error: null },
+    synchronized: value.status === "deleted",
   };
 }
 
@@ -440,6 +441,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           onSome: historyMetaFromSnapshot,
         }),
         sequence: initialSequence,
+        synchronized: false,
       };
   const state = yield* SubscriptionRef.make(initialState);
   const canLoadHistory = Option.isSome(httpClient) && Option.isSome(historyController);
@@ -586,6 +588,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           ...current,
           status: "synchronizing" as const,
           error: Option.none(),
+          synchronized: false,
         },
   );
   const setReady = SubscriptionRef.update(state, (current) =>
@@ -595,6 +598,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           ...current,
           status: "synchronizing" as const,
           error: Option.none(),
+          synchronized: false,
         },
   );
   const setDisconnected = Effect.gen(function* () {
@@ -602,6 +606,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     yield* SubscriptionRef.update(state, (current) => ({
       ...current,
       status: current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
+      synchronized: current.status === "deleted",
     }));
   });
   const setStreamError = (error: ThreadSyncError) =>
@@ -612,6 +617,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           status:
             current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
           error: Option.some(error),
+          synchronized: current.status === "deleted",
         })),
       ),
     );
@@ -660,6 +666,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         error,
         history,
         sequence,
+        synchronized: Option.isNone(error) && !waiting,
       };
     });
     // Active projections can update many times per second and retain large tool
@@ -698,6 +705,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         error: Option.none(),
         history: EMPTY_THREAD_HISTORY_META,
         sequence,
+        synchronized: true,
       };
     });
     yield* remember();
@@ -1015,12 +1023,19 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           if (applied) {
             return [
               { _tag: "resync", sequence: committedSequence, mismatch },
-              { ...current, status: nextStatus, sequence: committedSequence },
+              {
+                ...current,
+                status: nextStatus,
+                sequence: committedSequence,
+                synchronized: false,
+              },
             ];
           }
           return [
             { _tag: "resync", sequence: committedSequence, mismatch },
-            nextStatus === initial.status ? initial : { ...initial, status: nextStatus },
+            nextStatus === initial.status && initial.synchronized !== true
+              ? initial
+              : { ...initial, status: nextStatus, synchronized: false },
           ];
         }
         if (deleted) {
@@ -1039,6 +1054,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               ...current,
               status: liveAfterBatch ? ("live" as const) : ("synchronizing" as const),
               sequence: committedSequence,
+              synchronized: liveAfterBatch,
             },
           ];
         }
@@ -1126,9 +1142,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       yield* SubscriptionRef.updateSome(state, (current) =>
         Option.isSome(current.data) &&
         current.status !== "deleted" &&
-        current.status !== "live" &&
+        (current.status !== "live" || current.synchronized !== true) &&
         Option.isNone(current.error)
-          ? Option.some({ ...current, status: "live" as const })
+          ? Option.some({ ...current, status: "live" as const, synchronized: true })
           : Option.none(),
       );
       return;
@@ -1186,7 +1202,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           // A warm resume keeps its "live" status until it learns it is behind.
           yield* SubscriptionRef.updateSome(state, (current) =>
             current.status === "live"
-              ? Option.some({ ...current, status: "synchronizing" as const })
+              ? Option.some({
+                  ...current,
+                  status: "synchronizing" as const,
+                  synchronized: false,
+                })
               : Option.none(),
           );
           return;
@@ -1591,6 +1611,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                     ...latest,
                     data: Option.some(projection),
                     status: workAnchorId === undefined && waiting ? "synchronizing" : latest.status,
+                    synchronized:
+                      workAnchorId === undefined && waiting ? false : latest.synchronized,
                     history,
                   },
                 ];
@@ -1767,7 +1789,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       current.status === "deleted" ||
       (retrying && Option.isNone(current.data) && Option.isSome(current.error))
         ? current
-        : { ...current, status: "synchronizing" as const, error: Option.none() },
+        : {
+            ...current,
+            status: "synchronizing" as const,
+            error: Option.none(),
+            synchronized: false,
+          },
     );
   });
 

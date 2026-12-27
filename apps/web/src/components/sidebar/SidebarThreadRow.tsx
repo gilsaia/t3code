@@ -1954,6 +1954,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       <SidebarDelegatedTree
         parentRef={threadRef}
         parentKey={threadKey}
+        parentThread={thread}
         parentFresh={props.delegatedParentFresh}
         parentSignalSignature={props.delegatedParentSignalSignature}
         connectedChildren={props.connectedDelegatedChildren ?? EMPTY_DELEGATED_CHILDREN}

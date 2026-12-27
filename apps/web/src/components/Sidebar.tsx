@@ -1303,10 +1303,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const archivedDelegatedChildKeys = collectArchivedDelegatedChildKeys(allThreads);
   const delegatedShellAuthority = useAtomValue(delegatedEnvironmentShellAuthorityAtom);
   const hiddenThreadKeys = useHiddenThreadKeys();
-  const excludedDelegatedScopedKeys = mergeExcludedDelegatedScopedKeys(
+  const permanentlyRemovedDelegatedKeys = mergeExcludedDelegatedScopedKeys(
     archivedDelegatedChildKeys,
-    hiddenThreadKeys,
     delegatedShellAuthority.removedScopedKeys,
+  );
+  const excludedDelegatedScopedKeys = mergeExcludedDelegatedScopedKeys(
+    permanentlyRemovedDelegatedKeys,
+    hiddenThreadKeys,
   );
   const connectedEnvironmentIdSet = new Set(allConnectedEnvironmentIds);
   const [delegatedToggleByKey, setDelegatedToggleByKey] = useState<ReadonlyMap<string, boolean>>(
@@ -2755,13 +2758,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     threadByKey,
     connectedByParent: connectedDelegatedByParent,
     connectedEnvironmentIds: connectedEnvironmentIdSet,
+    permanentlyRemovedScopedKeys: permanentlyRemovedDelegatedKeys,
   });
   let effectiveKnownDelegatedByKey = knownDelegatedByKey;
   if (ratchetedKnownDelegatedByKey !== knownDelegatedByKey) {
     setKnownDelegatedByKey(ratchetedKnownDelegatedByKey);
     effectiveKnownDelegatedByKey = ratchetedKnownDelegatedByKey;
   }
-  const resolveDelegatedState = (thread: EnvironmentThreadShell, threadKey: string) => {
+  const computeDelegatedState = (thread: EnvironmentThreadShell, threadKey: string) => {
     const connectedChildren = connectedDelegatedByParent.get(threadKey) ?? EMPTY_THREADS;
     const known = effectiveKnownDelegatedByKey.get(threadKey);
     const presentation = resolveParentDelegatedPresentation({
@@ -2789,6 +2793,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         : undefined,
       knownSignature: known?.signature ?? "",
     };
+  };
+  const delegatedStateByKey = new Map<string, ReturnType<typeof computeDelegatedState>>();
+  const resolveDelegatedState = (thread: EnvironmentThreadShell, threadKey: string) => {
+    const cached = delegatedStateByKey.get(threadKey);
+    if (cached !== undefined) return cached;
+    const computed = computeDelegatedState(thread, threadKey);
+    delegatedStateByKey.set(threadKey, computed);
+    return computed;
   };
   const expandedDelegatedKeysList: string[] = [];
   const delegatedLayoutParts: string[] = [];

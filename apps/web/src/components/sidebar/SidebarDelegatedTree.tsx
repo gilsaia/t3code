@@ -9,6 +9,7 @@ import {
   resolveDelegatedTreeSnapshotAuthority,
   type DelegatedChildStatusTone,
   type DelegatedLayoutSnapshotUpdate,
+  type ParentDelegatedSignalThread,
   type SidebarDelegatedChildRow,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -78,6 +79,7 @@ export type SidebarDelegatedLayoutSnapshot = DelegatedLayoutSnapshotUpdate;
 export interface SidebarDelegatedTreeProps {
   readonly parentRef: ScopedThreadRef;
   readonly parentKey: string;
+  readonly parentThread?: ParentDelegatedSignalThread | undefined;
   readonly parentFresh?: boolean | undefined;
   readonly parentSignalSignature?: string | undefined;
   readonly connectedChildren: ReadonlyArray<EnvironmentThreadShell>;
@@ -292,6 +294,7 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
   const { parentRef, parentKey, parentSignalSignature, onDelegatedLayoutChange } = props;
   const projection = useAtomValue(environmentThreadDetails.subagentsSourceAtom(parentRef));
   const detailStatus = useAtomValue(environmentThreadDetails.statusAtom(parentRef));
+  const detailSynchronized = useAtomValue(environmentThreadDetails.synchronizedAtom(parentRef));
   const childShellsComplete = useSubagentChildShellsComplete(parentRef);
   const environmentShellAuthority = useAtomValue(delegatedEnvironmentShellAuthorityAtom);
   const hiddenThreadKeys = useHiddenThreadKeys();
@@ -321,8 +324,12 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
   const activeCount = rows.filter((row) => row.active).length;
   const { authoritative, loading } = resolveDelegatedTreeSnapshotAuthority({
     detailStatus,
+    detailSynchronized,
     parentFresh,
     count: rows.length,
+    activeCount,
+    parentThread: props.parentThread,
+    projection,
   });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the parent sidebar list to refresh layout measurements and shift guard on placeholder/hydrated transitions and row changes
