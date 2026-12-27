@@ -79,6 +79,13 @@ import {
   scopeThreadRef,
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
+import {
+  canExpandDelegatedTree,
+  hasActiveDelegatedChildren,
+  indexConnectedDelegatedChildren,
+  isConnectedDelegatedChildActive,
+  partitionProjectionSubagents,
+} from "@t3tools/client-runtime/state/thread-subagents";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
 
 import { ChevronDownIcon, ListFilterIcon, PlusIcon, XIcon } from "lucide-react";
@@ -173,7 +180,7 @@ import { usePagePanelRef } from "../state/pagePanel";
 import { environmentPresentations } from "../state/presentation";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { environmentProjects, projectIconFallbacksByKeyAtom } from "../state/projects";
-import { threadEnvironment } from "../state/threads";
+import { environmentThreadDetails, threadEnvironment } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { useThreadSearch } from "../state/queries";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -389,6 +396,7 @@ function SidebarSortableContext({
   settledVisibleCount,
   routeThreadKey,
   snoozedThreadCount,
+  expandedDelegatedKeys,
 }: Required<
   Omit<Parameters<typeof createSidebarSortingStrategy>[0], "cardHeight" | "slimHeight">
 > & {
@@ -404,6 +412,7 @@ function SidebarSortableContext({
         settledVisibleCount,
         routeThreadKey,
         snoozedThreadCount,
+        expandedDelegatedKeys,
       })
     : IDLE_SORTING_STRATEGY;
   return (
@@ -416,6 +425,10 @@ function SidebarSortableContext({
 const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map();
 const EMPTY_THREADS: readonly EnvironmentThreadShell[] = [];
 const EMPTY_DRAFT_IDS: readonly DraftId[] = [];
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_SUBAGENTS_SOURCE_ATOM = Atom.make(null).pipe(
+  Atom.withLabel("sidebar-subagents-source:empty"),
+);
 
 const REVEAL_ROW_CLASS_NAME =
   "flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default";
@@ -1123,6 +1136,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     select: (matches) =>
       matches.find((match) => isSidebarUtilityPage(match.pathname))?.pathname ?? null,
   });
+  const linkedRouteThreadKey = useMatches({
+    select: (matches) => {
+      for (let index = matches.length - 1; index >= 0; index -= 1) {
+        const params = matches[index]?.params as
+          | { linkedEnvironmentId?: string; linkedThreadId?: string }
+          | undefined;
+        if (params?.linkedEnvironmentId && params?.linkedThreadId) {
+          return scopedThreadKey(
+            scopeThreadRef(
+              params.linkedEnvironmentId as EnvironmentId,
+              params.linkedThreadId as ThreadId,
+            ),
+          );
+        }
+      }
+      return null;
+    },
+  });
   const routeDraftThread = useComposerDraftStore((store) =>
     routeTarget?.kind === "draft" ? store.getDraftSession(routeTarget.draftId) : null,
   );
@@ -1211,6 +1242,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeDraftRedirect,
   );
   const routeThreadKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : null;
+  const activeDelegatedThreadKey = routeThreadKey ?? linkedRouteThreadKey;
   const pagePanelRef = usePagePanelRef();
   const shortcutPanelRef = routeThreadRef ?? pagePanelRef;
 
@@ -1237,6 +1269,38 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const showRecentSearches = searchFocused && !isSearchingThreads && recentSearches.length > 0;
   const showThreadList = !isSearchingThreads && !showRecentSearches;
   const allThreads = useQuietThreadShells(isSearchingThreads);
+  const connectedDelegatedByParent = indexConnectedDelegatedChildren(allThreads);
+  const [delegatedToggleByKey, setDelegatedToggleByKey] = useState<ReadonlyMap<string, boolean>>(
+    () => new Map(),
+  );
+  const [knownSubagentCountByKey, setKnownSubagentCountByKey] = useState<
+    ReadonlyMap<string, number>
+  >(() => new Map());
+  const handleToggleDelegated = useStableCallback(
+    (parentKey: string, currentlyExpanded: boolean) => {
+      setDelegatedToggleByKey((current) => {
+        const next = new Map(current);
+        next.set(parentKey, !currentlyExpanded);
+        return next;
+      });
+    },
+  );
+  const handleDelegatedChildCountChange = useStableCallback((parentKey: string, count: number) => {
+    setKnownSubagentCountByKey((current) => {
+      if (current.get(parentKey) === count) return current;
+      const next = new Map(current);
+      next.set(parentKey, count);
+      return next;
+    });
+  });
+  const handleBeforeDelegatedNavigate = useStableCallback(() => {
+    if (useThreadSelectionStore.getState().selectedThreadKeys.size > 0) {
+      clearSelection();
+    }
+    if (isMobile) {
+      setOpenMobile(false);
+    }
+  });
   const threads =
     excludedEnvironmentIds.size === 0
       ? allThreads
@@ -1250,10 +1314,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ? asLaunchingThread(thread)
             : thread,
         );
-  const routeRowThreadKey =
-    routeThreadRef === null
-      ? null
-      : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
+  const routeRowThreadRef =
+    routeThreadRef === null ? null : resolveListedAncestorThreadRef(routeThreadRef, threads);
+  const routeRowThreadKey = routeRowThreadRef === null ? null : scopedThreadKey(routeRowThreadRef);
+  // ChatView already subscribes to the active route thread's detail, so reading its subagent
+  // source costs no extra stream and exposes the toggle for historical Case A parent rows.
+  const routeRowSubagentsSource = useAtomValue(
+    routeRowThreadRef === null
+      ? EMPTY_SUBAGENTS_SOURCE_ATOM
+      : environmentThreadDetails.subagentsSourceAtom(routeRowThreadRef),
+  );
+  const routeRowHasProjectionSubagents =
+    partitionProjectionSubagents(routeRowSubagentsSource).eligible.length > 0;
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
   const routeKeyInPlace = routeDraftThread?.promotedTo != null;
@@ -2457,7 +2529,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const cardGrowth =
       activeSection === "settled" || activeSection === "snoozed"
         ? (list
-            ?.querySelector('[data-testid="sidebar-row-card"]')
+            ?.querySelector('li:not([data-delegated-expanded]) [data-testid="sidebar-row-card"]')
             ?.closest("li")
             ?.getBoundingClientRect().height ?? 82 * scale) -
           36 * scale
@@ -2614,6 +2686,39 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       cancelThreadDrag();
     }
   }, [cancelThreadDrag, dragState, sidebarListItems]);
+  const resolveDelegatedState = (thread: EnvironmentThreadShell, threadKey: string) => {
+    const connectedChildren = connectedDelegatedByParent.get(threadKey) ?? EMPTY_THREADS;
+    const hasActive = hasActiveDelegatedChildren(thread, connectedChildren);
+    const knownCount = knownSubagentCountByKey.get(threadKey) ?? 0;
+    const hasKnown =
+      knownCount > 0 || (threadKey === routeRowThreadKey && routeRowHasProjectionSubagents);
+    const canExpand = canExpandDelegatedTree(thread, connectedChildren, hasKnown);
+    const manualOverride = delegatedToggleByKey.get(threadKey);
+    const expanded = canExpand && (manualOverride ?? hasActive);
+    const runningCount = Math.max(
+      thread.runningSubagentCount ?? 0,
+      thread.pendingBackgroundTasks.filter((task) => task.kind === "subagent").length,
+      connectedChildren.filter(isConnectedDelegatedChildActive).length,
+    );
+    const badgeCount = Math.max(knownCount, connectedChildren.length, runningCount);
+    return { connectedChildren, hasActive, canExpand, expanded, badgeCount };
+  };
+  const expandedDelegatedKeysList: string[] = [];
+  const delegatedLayoutParts: string[] = [];
+  for (const key of orderedThreadKeys) {
+    const thread = threadByKey.get(key);
+    if (!thread) continue;
+    const state = resolveDelegatedState(thread, key);
+    if (state.expanded) {
+      expandedDelegatedKeysList.push(key);
+      delegatedLayoutParts.push(
+        `${key}:${knownSubagentCountByKey.get(key) ?? state.connectedChildren.length}`,
+      );
+    }
+  }
+  const expandedDelegatedKeys =
+    expandedDelegatedKeysList.length === 0 ? EMPTY_STRING_SET : new Set(expandedDelegatedKeysList);
+  const delegatedLayoutKey = delegatedLayoutParts.join(",");
   // Only order, section, or draft changes need layout reads and motion.
   const listMotionLayoutKey = [
     sidebarListItemsKey,
@@ -2624,6 +2729,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       )
       .join("\n") ?? "",
     draftIds.join("\n"),
+    delegatedLayoutKey,
   ].join("\0");
   const listMotionAnimate = dragState === null && sidebarListItems.length + draftIds.length > 0;
   // Cache on both fields so layout-key changes trigger the effect even when animate is unchanged.
@@ -2633,6 +2739,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     snoozedShelfExpanded,
     settledShelfExpanded,
     showEmptyState,
+    delegatedLayoutKey,
   ].join(":");
   const previousShelfLayoutKeyRef = useRef(shelfLayoutKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records moved rows and updates list motion after each layout-affecting commit
@@ -4029,6 +4136,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 settledVisibleCount={settledVisibleCount}
                 routeThreadKey={routeRowThreadKey}
                 snoozedThreadCount={snoozedThreads.length}
+                expandedDelegatedKeys={expandedDelegatedKeys}
               >
                 <ul
                   ref={attachTreeRef}
@@ -4070,6 +4178,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       const isCard =
                         section === "active" || section === "pinned" || section === "working";
                       const outline = outlines.get(threadKey);
+                      const delegatedState = resolveDelegatedState(thread, threadKey);
                       const rowVariant = outline
                         ? "outline"
                         : folderRow
@@ -4183,6 +4292,28 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           onUnpin={attemptUnpin}
                           onAcknowledgeWoke={acknowledgeWoke}
                           onFileDropThreads={handleFileDrop}
+                          canExpandDelegated={delegatedState.canExpand}
+                          delegatedExpanded={delegatedState.expanded}
+                          hasActiveDelegated={delegatedState.hasActive}
+                          delegatedBadgeCount={delegatedState.badgeCount}
+                          connectedDelegatedChildren={
+                            delegatedState.expanded ? delegatedState.connectedChildren : undefined
+                          }
+                          activeDelegatedThreadKey={
+                            delegatedState.expanded ? activeDelegatedThreadKey : null
+                          }
+                          environmentLabelById={
+                            delegatedState.expanded ? environmentLabelById : undefined
+                          }
+                          environmentMachineById={
+                            delegatedState.expanded ? environmentMachineById : undefined
+                          }
+                          providerEntriesByEnvironment={
+                            delegatedState.expanded ? providerEntriesByEnvironment : undefined
+                          }
+                          onToggleDelegated={handleToggleDelegated}
+                          onDelegatedChildCountChange={handleDelegatedChildCountChange}
+                          onBeforeDelegatedNavigate={handleBeforeDelegatedNavigate}
                         />
                       );
                     };

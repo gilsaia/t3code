@@ -1,22 +1,35 @@
 import * as DateTime from "effect/DateTime";
 import type { EnvironmentId, NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import {
   canStopNativeSubagent,
   isOrchestrationV2WorkActive,
+  orchestrationV2SubagentDisplayStatus,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItemStatus,
 } from "@t3tools/contracts/orchestrationV2";
+import {
+  isProviderDriverKind,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
 import { copySorted } from "@t3tools/shared/Array";
+import { formatModelSlugName } from "@t3tools/shared/model";
 
+import { scopedThreadKey, scopeThreadRef } from "../environment/scoped.ts";
 import { resolveLinkedThreadOpen } from "../linkedThread.ts";
 import { sideThreadKindOf } from "../sideThread.ts";
+import type { EnvironmentThreadShell } from "./models.ts";
+import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
 import {
   deriveWorkflowGroups,
   isActiveSubagentStatus,
   isTerminalSubagentStatus,
   projectedSubagentsToRuntime,
+  promptTitle,
   type SubagentWorkflowGroup,
 } from "./subagentRuntime.ts";
 import { selectLatestSubagentsByChildThread } from "./threadRelationships.ts";
@@ -1200,4 +1213,500 @@ export function deriveThreadSubagentsOverview(input: {
     liveCount,
     settledCount,
   };
+}
+
+export type DelegatedChildStatusTone = "working" | "waiting" | "done" | "failed" | "stopped";
+
+export interface SidebarDelegatedChildRow {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId | null;
+  readonly isRemote: boolean;
+  readonly environmentLabel: string | null;
+  readonly title: string;
+  readonly providerInstanceId: ProviderInstanceId | null;
+  readonly modelSlug: string | null;
+  readonly status: OrchestrationV2TurnItemStatus;
+  readonly statusTone: DelegatedChildStatusTone;
+  readonly active: boolean;
+  readonly startedAt: string | null;
+  readonly completedAt: string | null;
+  readonly updatedAt: string | null;
+  readonly sortTimeMs: number;
+  readonly remoteChild: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly label: string;
+  } | null;
+  readonly subagentId: NodeId | null;
+}
+
+export function resolveDelegatedChildStatusTone(
+  status: OrchestrationV2TurnItemStatus,
+): DelegatedChildStatusTone {
+  switch (status) {
+    case "pending":
+    case "running":
+      return "working";
+    case "waiting":
+      return "waiting";
+    case "completed":
+      return "done";
+    case "failed":
+      return "failed";
+    case "idle":
+    case "cancelled":
+    case "interrupted":
+      return "stopped";
+  }
+}
+
+function humanizeProviderInstanceId(instanceId: string): string {
+  return instanceId
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[_:-]+/g, " ")
+    .trim()
+    .replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+/**
+ * Resolves a real provider driver from a known catalog driver or providerInstanceId.
+ * Remote launches record `driver: "remote"`, which is never a provider identity.
+ */
+export function resolveDelegatedProviderDriver(
+  providerInstanceId: string | null | undefined,
+  knownDriver?: ProviderDriverKind | null | undefined,
+): ProviderDriverKind | null {
+  if (knownDriver != null && knownDriver !== "remote") return knownDriver;
+  const trimmed = providerInstanceId?.trim();
+  if (!trimmed || trimmed === "remote") return null;
+  if (
+    isProviderDriverKind(trimmed) &&
+    Object.prototype.hasOwnProperty.call(PROVIDER_DISPLAY_NAMES, trimmed)
+  ) {
+    return trimmed;
+  }
+  const separatorIndex = trimmed.search(/[_:]/);
+  if (separatorIndex > 0) {
+    const prefix = trimmed.slice(0, separatorIndex);
+    if (
+      prefix !== "remote" &&
+      isProviderDriverKind(prefix) &&
+      Object.prototype.hasOwnProperty.call(PROVIDER_DISPLAY_NAMES, prefix)
+    ) {
+      return prefix;
+    }
+  }
+  return null;
+}
+
+export function formatDelegatedProviderModelLabel(input: {
+  readonly providerInstanceId: string | null | undefined;
+  readonly modelSlug: string | null | undefined;
+  readonly providerDisplayName?: string | null | undefined;
+  readonly resolvedModelName?: string | null | undefined;
+  readonly driverKind?: ProviderDriverKind | null | undefined;
+}): {
+  readonly driverKind: ProviderDriverKind | null;
+  readonly providerLabel: string | null;
+  readonly modelLabel: string | null;
+  readonly combinedLabel: string | null;
+} {
+  const driverKind = resolveDelegatedProviderDriver(input.providerInstanceId, input.driverKind);
+  const rawInstanceId = input.providerInstanceId?.trim();
+  const providerLabel =
+    input.providerDisplayName?.trim() ||
+    (driverKind !== null ? (PROVIDER_DISPLAY_NAMES[driverKind] ?? null) : null) ||
+    (rawInstanceId && rawInstanceId !== "remote"
+      ? humanizeProviderInstanceId(rawInstanceId)
+      : null);
+  const rawModel = input.modelSlug?.trim();
+  const modelLabel =
+    input.resolvedModelName?.trim() || (rawModel ? formatModelSlugName(rawModel) : null);
+  const combinedLabel =
+    providerLabel && modelLabel
+      ? modelLabel.toLowerCase().includes(providerLabel.toLowerCase())
+        ? modelLabel
+        : `${providerLabel} · ${modelLabel}`
+      : (modelLabel ?? providerLabel);
+  return { driverKind, providerLabel, modelLabel, combinedLabel };
+}
+
+export function connectedDelegatedChildStatus(
+  shell: Pick<
+    EnvironmentThreadShell,
+    | "hasPendingApprovals"
+    | "hasPendingUserInput"
+    | "blockedOnThreadWait"
+    | "runningSubagentCount"
+    | "pendingBackgroundTasks"
+    | "source"
+  >,
+): OrchestrationV2TurnItemStatus {
+  if (shell.hasPendingApprovals || shell.hasPendingUserInput || shell.blockedOnThreadWait) {
+    return "waiting";
+  }
+  const source = shell.source;
+  if (source.activityRunStatus != null) {
+    return normalizeSubagentStatus(source.activityRunStatus);
+  }
+  if (source.status === "queued") return "pending";
+  if (
+    source.status === "idle" &&
+    ((shell.runningSubagentCount ?? 0) > 0 ||
+      shell.pendingBackgroundTasks.some((task) => task.kind === "subagent"))
+  ) {
+    return "waiting";
+  }
+  if (source.status === "idle" && source.latestRunId !== null) return "completed";
+  return normalizeSubagentStatus(source.status);
+}
+
+export function isConnectedDelegatedChildActive(
+  shell: Pick<
+    EnvironmentThreadShell,
+    | "hasPendingApprovals"
+    | "hasPendingUserInput"
+    | "blockedOnThreadWait"
+    | "runningSubagentCount"
+    | "pendingBackgroundTasks"
+    | "source"
+  >,
+): boolean {
+  return isOrchestrationV2WorkActive(connectedDelegatedChildStatus(shell));
+}
+
+export function indexConnectedDelegatedChildren(
+  threads: ReadonlyArray<EnvironmentThreadShell>,
+): ReadonlyMap<string, ReadonlyArray<EnvironmentThreadShell>> {
+  const byParent = new Map<string, EnvironmentThreadShell[]>();
+  const seenByParent = new Map<string, Set<string>>();
+  for (const thread of threads) {
+    if (
+      thread.archivedAt !== null ||
+      thread.deletedAt !== null ||
+      thread.lineage.sideChat === true
+    ) {
+      continue;
+    }
+    let parentRef: ScopedThreadRef | null = null;
+    if (thread.delegatedFrom != null) {
+      parentRef = scopeThreadRef(thread.delegatedFrom.environmentId, thread.delegatedFrom.threadId);
+    } else if (
+      thread.lineage.relationshipToParent === "subagent" &&
+      thread.lineage.parentThreadId !== null
+    ) {
+      parentRef = scopeThreadRef(thread.environmentId, thread.lineage.parentThreadId);
+    }
+    if (
+      parentRef === null ||
+      (parentRef.environmentId === thread.environmentId && parentRef.threadId === thread.id)
+    ) {
+      continue;
+    }
+    const parentKey = scopedThreadKey(parentRef);
+    const childKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    let seen = seenByParent.get(parentKey);
+    if (seen === undefined) {
+      seen = new Set();
+      seenByParent.set(parentKey, seen);
+    }
+    if (seen.has(childKey)) continue;
+    seen.add(childKey);
+    const list = byParent.get(parentKey);
+    if (list === undefined) byParent.set(parentKey, [thread]);
+    else list.push(thread);
+  }
+  return byParent;
+}
+
+export function hasActiveDelegatedChildren(
+  thread: Pick<
+    EnvironmentThreadShell,
+    "runningSubagentCount" | "remoteWorking" | "pendingBackgroundTasks"
+  >,
+  connectedChildren: ReadonlyArray<EnvironmentThreadShell>,
+): boolean {
+  return (
+    (thread.runningSubagentCount ?? 0) > 0 ||
+    thread.remoteWorking === true ||
+    thread.pendingBackgroundTasks.some((task) => task.kind === "subagent") ||
+    connectedChildren.some(isConnectedDelegatedChildActive)
+  );
+}
+
+export function canExpandDelegatedTree(
+  thread: Pick<
+    EnvironmentThreadShell,
+    "runningSubagentCount" | "remoteWorking" | "pendingBackgroundTasks"
+  >,
+  connectedChildren: ReadonlyArray<EnvironmentThreadShell>,
+  hasKnownSubagents = false,
+): boolean {
+  return (
+    connectedChildren.length > 0 ||
+    hasKnownSubagents ||
+    hasActiveDelegatedChildren(thread, connectedChildren)
+  );
+}
+
+function nonEmptyTrimmed(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+function parseIsoEpochMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isPreferredDelegatedProjectionRecord(candidate: Subagent, current: Subagent): boolean {
+  const currentRank = remoteSubagentRank(
+    normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(current)),
+  );
+  const candidateRank = remoteSubagentRank(
+    normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(candidate)),
+  );
+  if (currentRank !== candidateRank) return candidateRank > currentRank;
+  const candidateMs = dateTimeMillis(candidate.startedAt ?? candidate.updatedAt);
+  const currentMs = dateTimeMillis(current.startedAt ?? current.updatedAt);
+  if (candidateMs !== currentMs) return candidateMs > currentMs;
+  const candidateUpdated = dateTimeMillis(candidate.updatedAt);
+  const currentUpdated = dateTimeMillis(current.updatedAt);
+  if (candidateUpdated !== currentUpdated) return candidateUpdated > currentUpdated;
+  return candidate.id >= current.id;
+}
+
+export function deriveSidebarDelegatedChildren(input: {
+  readonly parentRef: ScopedThreadRef;
+  readonly projection: Pick<Projection, "runs" | "subagents"> | null | undefined;
+  readonly connectedChildren: ReadonlyArray<EnvironmentThreadShell>;
+  readonly environmentLabelById?: ReadonlyMap<EnvironmentId, string> | undefined;
+  readonly resolve?: M | undefined;
+}): ReadonlyArray<SidebarDelegatedChildRow> {
+  const resolve = input.resolve ?? mSource;
+  const { eligible, rolledBackOnlyChildThreadIds } = partitionProjectionSubagents(input.projection);
+
+  const projectedByScopedKey = new Map<string, Subagent>();
+  const threadlessProjected: Subagent[] = [];
+  for (const subagent of eligible) {
+    if (subagent.childThreadId !== null) {
+      const key = scopedThreadKey(
+        scopeThreadRef(input.parentRef.environmentId, subagent.childThreadId),
+      );
+      const existing = projectedByScopedKey.get(key);
+      if (existing === undefined || isPreferredDelegatedProjectionRecord(subagent, existing)) {
+        projectedByScopedKey.set(key, subagent);
+      }
+      continue;
+    }
+    if (subagent.remoteChild !== undefined) {
+      const key = scopedThreadKey(
+        scopeThreadRef(subagent.remoteChild.environmentId, subagent.remoteChild.threadId),
+      );
+      const existing = projectedByScopedKey.get(key);
+      if (existing === undefined || isPreferredDelegatedProjectionRecord(subagent, existing)) {
+        projectedByScopedKey.set(key, subagent);
+      }
+      continue;
+    }
+    threadlessProjected.push(subagent);
+  }
+
+  const shellByScopedKey = new Map<string, EnvironmentThreadShell>();
+  for (const shell of input.connectedChildren) {
+    if (shell.archivedAt !== null || shell.deletedAt !== null || shell.lineage.sideChat === true) {
+      continue;
+    }
+    // Rolled-back child ids from the parent projection are unqualified and apply only locally.
+    if (
+      shell.environmentId === input.parentRef.environmentId &&
+      rolledBackOnlyChildThreadIds.has(shell.id)
+    ) {
+      continue;
+    }
+    const key = scopedThreadKey(scopeThreadRef(shell.environmentId, shell.id));
+    if (!shellByScopedKey.has(key)) shellByScopedKey.set(key, shell);
+  }
+
+  const rows: SidebarDelegatedChildRow[] = [];
+  const buildMergedRow = (
+    key: string,
+    projected: Subagent | null,
+    shell: EnvironmentThreadShell | null,
+  ): SidebarDelegatedChildRow => {
+    const environmentId =
+      shell?.environmentId ??
+      projected?.remoteChild?.environmentId ??
+      input.parentRef.environmentId;
+    const threadId =
+      shell?.id ?? projected?.remoteChild?.threadId ?? projected?.childThreadId ?? null;
+    const isRemote = environmentId !== input.parentRef.environmentId;
+    const environmentLabel =
+      input.environmentLabelById?.get(environmentId) ??
+      nonEmptyTrimmed(projected?.remoteChild?.label) ??
+      null;
+
+    let status: OrchestrationV2TurnItemStatus;
+    let startedAt: string | null;
+    let completedAt: string | null;
+    let updatedAt: string | null;
+    let preferShell = false;
+
+    if (projected === null && shell !== null) {
+      preferShell = true;
+      status = connectedDelegatedChildStatus(shell);
+      const active = isOrchestrationV2WorkActive(status);
+      startedAt = active
+        ? (shell.runtime?.activityStartedAt ?? shell.latestRun?.startedAt ?? shell.createdAt)
+        : (shell.latestRun?.startedAt ?? shell.createdAt);
+      completedAt = active ? null : (shell.latestRun?.completedAt ?? null);
+      updatedAt = shell.updatedAt;
+    } else if (projected !== null && shell === null) {
+      status = normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(projected));
+      const active = isOrchestrationV2WorkActive(status);
+      startedAt = projected.startedAt === null ? null : DateTime.formatIso(projected.startedAt);
+      completedAt = active
+        ? null
+        : projected.completedAt === null
+          ? null
+          : DateTime.formatIso(projected.completedAt);
+      updatedAt = DateTime.formatIso(projected.updatedAt);
+    } else {
+      const subagent = projected!;
+      const connected = shell!;
+      const projectedStatus = normalizeSubagentStatus(
+        orchestrationV2SubagentDisplayStatus(subagent),
+      );
+      const projectedActive = isOrchestrationV2WorkActive(projectedStatus);
+      const projectedRefMs = dateTimeMillis(
+        subagent.completedAt ?? subagent.updatedAt ?? subagent.startedAt,
+      );
+      const shellStatus = connectedDelegatedChildStatus(connected);
+      const shellActive = isOrchestrationV2WorkActive(shellStatus);
+      const shellLatestRunMs = Math.max(
+        dateTimeMillis(connected.source.latestRunRequestedAt),
+        dateTimeMillis(connected.source.latestRunStartedAt),
+      );
+      const shellSettledSameRemoteRun =
+        subagent.remoteChild?.runId !== undefined &&
+        connected.source.latestRunId === subagent.remoteChild.runId &&
+        connected.source.latestRunCompletedAt != null;
+      const shellHasNewerSettledRun =
+        shellLatestRunMs > 0 &&
+        shellLatestRunMs > projectedRefMs &&
+        (!projectedActive || connected.source.latestRunCompletedAt != null);
+
+      if (shellActive) {
+        preferShell = true;
+        status = shellStatus;
+        startedAt =
+          connected.runtime?.activityStartedAt ??
+          connected.latestRun?.startedAt ??
+          (subagent.startedAt === null ? null : DateTime.formatIso(subagent.startedAt));
+        completedAt = null;
+        updatedAt = connected.updatedAt;
+      } else if (shellSettledSameRemoteRun || shellHasNewerSettledRun) {
+        preferShell = true;
+        status = shellStatus;
+        startedAt =
+          connected.latestRun?.startedAt ??
+          (subagent.startedAt === null ? null : DateTime.formatIso(subagent.startedAt));
+        completedAt =
+          connected.latestRun?.completedAt ??
+          (subagent.completedAt === null ? null : DateTime.formatIso(subagent.completedAt));
+        updatedAt = connected.updatedAt;
+      } else {
+        status = projectedStatus;
+        startedAt = subagent.startedAt === null ? null : DateTime.formatIso(subagent.startedAt);
+        completedAt = projectedActive
+          ? null
+          : subagent.completedAt === null
+            ? null
+            : DateTime.formatIso(subagent.completedAt);
+        updatedAt = DateTime.formatIso(subagent.updatedAt);
+      }
+    }
+
+    const active = isOrchestrationV2WorkActive(status);
+    const providerInstanceId = preferShell
+      ? (shell?.runtime?.providerInstanceId ??
+        shell?.modelSelection.instanceId ??
+        shell?.providerInstanceId ??
+        projected?.modelSelection?.instanceId ??
+        projected?.providerInstanceId ??
+        null)
+      : (projected?.modelSelection?.instanceId ??
+        projected?.providerInstanceId ??
+        shell?.runtime?.providerInstanceId ??
+        shell?.modelSelection.instanceId ??
+        shell?.providerInstanceId ??
+        null);
+    const modelSlug = preferShell
+      ? (nonEmptyTrimmed(shell?.modelSelection.model) ??
+        nonEmptyTrimmed(projected?.executedModel) ??
+        nonEmptyTrimmed(projected?.modelSelection?.model) ??
+        nonEmptyTrimmed(projected?.model))
+      : (nonEmptyTrimmed(projected?.executedModel) ??
+        nonEmptyTrimmed(projected?.modelSelection?.model) ??
+        nonEmptyTrimmed(shell?.modelSelection.model) ??
+        nonEmptyTrimmed(projected?.model));
+
+    const rawTitle =
+      nonEmptyTrimmed(shell?.title) ??
+      nonEmptyTrimmed(projected?.title) ??
+      nonEmptyTrimmed(projected?.remoteChild?.title) ??
+      (projected && projected.prompt.trim().length > 0 ? promptTitle(projected.prompt) : null) ??
+      resolve(msg("Subagent"));
+
+    const sortTimeMs = Math.max(
+      parseIsoEpochMs(startedAt),
+      parseIsoEpochMs(completedAt),
+      parseIsoEpochMs(updatedAt),
+    );
+
+    return {
+      key,
+      environmentId,
+      threadId,
+      isRemote,
+      environmentLabel,
+      title: formatSubagentDisplayTitle(rawTitle),
+      providerInstanceId,
+      modelSlug,
+      status,
+      statusTone: resolveDelegatedChildStatusTone(status),
+      active,
+      startedAt,
+      completedAt,
+      updatedAt,
+      sortTimeMs,
+      remoteChild:
+        isRemote && threadId !== null
+          ? {
+              environmentId,
+              threadId,
+              label: environmentLabel ?? projected?.remoteChild?.label ?? "",
+            }
+          : null,
+      subagentId: projected?.id ?? null,
+    };
+  };
+
+  const mergedKeys = new Set<string>([...projectedByScopedKey.keys(), ...shellByScopedKey.keys()]);
+  for (const key of mergedKeys) {
+    rows.push(
+      buildMergedRow(key, projectedByScopedKey.get(key) ?? null, shellByScopedKey.get(key) ?? null),
+    );
+  }
+  for (const projected of threadlessProjected) {
+    rows.push(buildMergedRow(`subagent:${projected.id}`, projected, null));
+  }
+
+  return copySorted(rows, (left, right) => {
+    if (left.active !== right.active) return left.active ? -1 : 1;
+    if (left.sortTimeMs !== right.sortTimeMs) return right.sortTimeMs - left.sortTimeMs;
+    return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
+  });
 }

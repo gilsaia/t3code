@@ -185,6 +185,7 @@ export function createSidebarSortingStrategy(input: {
   settledVisibleCount?: number;
   routeThreadKey?: string | null;
   snoozedThreadCount?: number;
+  expandedDelegatedKeys?: ReadonlySet<string>;
   cardHeight?: number;
   slimHeight?: number;
 }): SortingStrategy {
@@ -227,8 +228,12 @@ export function createSidebarSortingStrategy(input: {
         continue;
       }
       if (item.kind === "thread" && item.hidden) continue;
-      // Rows under a group heading have their own height.
-      if (item.kind === "thread" && item.group === undefined) {
+      // Rows under a group heading or with an expanded delegated subtree have their own height.
+      if (
+        item.kind === "thread" &&
+        item.group === undefined &&
+        !input.expandedDelegatedKeys?.has(item.key)
+      ) {
         if (item.section === "pinned" || item.section === "active" || item.section === "working")
           cardHeight ??= rects[index]?.height;
         else slimHeight ??= rects[index]?.height;
@@ -310,17 +315,24 @@ export function createSidebarSortingStrategy(input: {
     }
     marker("settled-header");
     section("settled");
+    const isCardSection = (section: SidebarSection) =>
+      section === "pinned" || section === "active" || section === "working";
     const heights = projected.map((item) => {
       const index = indices.get(sidebarListItemId(item));
       const rect = index === undefined ? undefined : rects[index];
       const fallback =
-        item.kind === "thread" &&
-        item.group === undefined &&
-        (item.section === "pinned" || item.section === "active" || item.section === "working")
+        item.kind === "thread" && item.group === undefined && isCardSection(item.section)
           ? cardHeight
           : slimHeight;
       const moved =
         item.kind === "thread" && item.key === active.key && active.section !== item.section;
+      const movedChangesHeight =
+        moved &&
+        !(
+          input.expandedDelegatedKeys?.has(item.key) &&
+          isCardSection(active.section) &&
+          isCardSection(item.section)
+        );
       if (
         item.kind === "marker" &&
         (item.marker === "pinned-header" || item.marker === "pinned-divider")
@@ -333,7 +345,7 @@ export function createSidebarSortingStrategy(input: {
         ? active.kind === "group"
           ? (rect?.height ?? 0)
           : slimHeight
-        : moved
+        : movedChangesHeight
           ? fallback
           : (rect?.height ?? fallback);
     });

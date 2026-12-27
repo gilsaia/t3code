@@ -480,6 +480,43 @@ describe("sidebar drag projection", () => {
     );
     expect(strategy({ ...args, rects, index: 5 })?.y).toBe(0);
   });
+
+  it("ignores expanded delegated row height when sampling baseline card height while preserving its actual displacement", () => {
+    const items = [
+      pinnedHeader,
+      divider,
+      thread("a1", "active"),
+      thread("a2", "active"),
+      settledHeader,
+      thread("s1", "settled"),
+    ];
+    const base = layout(items, "s1", "a1");
+    // Inflate `a1` as an expanded delegated tree row (200px instead of 82px) and shift rows below it.
+    const extra = 118;
+    const rects = base.rects.map((rect, index) =>
+      index === 2
+        ? { ...rect, height: rect.height + extra, bottom: rect.bottom + extra }
+        : index > 2
+          ? { ...rect, top: rect.top + extra, bottom: rect.bottom + extra }
+          : rect,
+    );
+    const expandedDelegatedKeys = new Set(["a1"]);
+    const strategy = createSidebarSortingStrategy({
+      items,
+      settledOrder: [],
+      settledExpanded: true,
+      expandedDelegatedKeys,
+    });
+
+    // Moving slim `s1` above expanded `a1` reserves standard single-card height (82 + 1 = 83), not 201.
+    const moveSlimIn = { ...base, rects };
+    expect(strategy({ ...moveSlimIn, index: 2 })?.y).toBe(83);
+    expect(strategy({ ...moveSlimIn, index: 3 })?.y).toBe(83);
+
+    // Reordering expanded `a1` below `a2` displaces `a2` by `a1`'s actual expanded height (200 + 1 = 201).
+    const reorderExpanded = { ...base, rects, activeIndex: 2, overIndex: 3 };
+    expect(strategy({ ...reorderExpanded, index: 3 })?.y).toBe(-201);
+  });
 });
 
 describe("lifted card clearance", () => {

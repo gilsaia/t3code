@@ -29,6 +29,7 @@ import {
   formatWorkingDurationLabel,
   resolveThreadProviderStack,
   workingDurationShownMs,
+  type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { secondTick, toServerClock } from "@t3tools/client-runtime/clock";
@@ -45,6 +46,7 @@ import {
   ArrowRightLeftIcon,
   BotIcon,
   CheckIcon,
+  ChevronRightIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
@@ -172,6 +174,7 @@ import { useOwnerWindow } from "~/lib/ownerWindow";
 import { visibleClock } from "~/lib/visibleClock";
 import { useThreadHasUnsentDraft } from "../../composerDraftStore";
 import { useThreadIntentPrefetch } from "./useThreadIntentPrefetch";
+import { SidebarDelegatedTree } from "./SidebarDelegatedTree";
 
 // The fields thread rows show. Provider status pushes refresh `checkedAt`,
 // status and auth on every provider; leaving those out keeps each
@@ -951,6 +954,20 @@ type SidebarThreadRowProps = {
   onFileDropThreads?: ((threadRef: ScopedThreadRef, files: File[]) => void) | undefined;
   /** A sample row in the layout editor: no live git, pull request or issue lookups, no hover card. */
   preview?: boolean | undefined;
+  canExpandDelegated?: boolean | undefined;
+  delegatedExpanded?: boolean | undefined;
+  hasActiveDelegated?: boolean | undefined;
+  delegatedBadgeCount?: number | undefined;
+  connectedDelegatedChildren?: ReadonlyArray<EnvironmentThreadShell> | undefined;
+  activeDelegatedThreadKey?: string | null | undefined;
+  environmentLabelById?: ReadonlyMap<EnvironmentId, string> | undefined;
+  environmentMachineById?: ReadonlyMap<EnvironmentId, EnvironmentMachineKind> | undefined;
+  providerEntriesByEnvironment?:
+    | ReadonlyMap<string, ReadonlyMap<string, SidebarProviderEntry>>
+    | undefined;
+  onToggleDelegated?: ((threadKey: string, currentlyExpanded: boolean) => void) | undefined;
+  onDelegatedChildCountChange?: ((parentKey: string, count: number) => void) | undefined;
+  onBeforeDelegatedNavigate?: (() => void) | undefined;
 };
 
 // Mounted only while renaming, so each rename starts uncommitted.
@@ -1016,6 +1033,7 @@ const NO_INTENT_PREFETCH = {
   onPointerLeave: undefined,
   onPointerDown: undefined,
 } as const;
+const EMPTY_DELEGATED_CHILDREN: ReadonlyArray<EnvironmentThreadShell> = [];
 
 export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
   const gt = useGT();
@@ -1879,6 +1897,64 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     reservesWrappedTitle: titleWraps && !titleGrows,
   })}rem`;
   const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
+  const delegatedExpanded = Boolean(props.delegatedExpanded && !props.preview);
+  const delegatedToggleButton =
+    props.canExpandDelegated && !props.preview ? (
+      <SharedTooltipTrigger
+        side="top"
+        label={delegatedExpanded ? gt`Hide delegated agents` : gt`Show delegated agents`}
+        render={
+          <button
+            type="button"
+            data-testid={`sidebar-delegated-toggle-${thread.id}`}
+            aria-expanded={delegatedExpanded}
+            aria-label={delegatedExpanded ? gt`Hide delegated agents` : gt`Show delegated agents`}
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              props.onToggleDelegated?.(threadKey, delegatedExpanded);
+            }}
+            onDoubleClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.stopPropagation();
+              }
+            }}
+            className={cn(
+              "inline-flex h-5 shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 text-2xs font-medium tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              props.hasActiveDelegated
+                ? "text-info-foreground hover:bg-sidebar-row-hover"
+                : "text-secondary-label hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+            )}
+          />
+        }
+      >
+        <ChevronRightIcon
+          aria-hidden
+          className={cn("size-3 shrink-0", delegatedExpanded && "rotate-90")}
+        />
+        {(props.delegatedBadgeCount ?? 0) > 0 ? <span>{props.delegatedBadgeCount}</span> : null}
+      </SharedTooltipTrigger>
+    ) : null;
+  const delegatedTreeNode =
+    delegatedExpanded &&
+    props.environmentLabelById !== undefined &&
+    props.environmentMachineById !== undefined &&
+    props.providerEntriesByEnvironment !== undefined ? (
+      <SidebarDelegatedTree
+        parentRef={threadRef}
+        parentKey={threadKey}
+        connectedChildren={props.connectedDelegatedChildren ?? EMPTY_DELEGATED_CHILDREN}
+        activeThreadKey={props.activeDelegatedThreadKey ?? null}
+        environmentLabelById={props.environmentLabelById}
+        environmentMachineById={props.environmentMachineById}
+        providerEntriesByEnvironment={props.providerEntriesByEnvironment}
+        onOpenLocalThread={onThreadActivate}
+        onBeforeNavigate={props.onBeforeDelegatedNavigate}
+        onChildCountChange={props.onDelegatedChildCountChange}
+      />
+    ) : null;
 
   if (variant !== "card") {
     const outline = variant === "outline";
@@ -1909,11 +1985,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       <li
         data-thread-item={threadKey}
         data-sidebar-section={props.section}
+        data-delegated-expanded={delegatedExpanded ? "" : undefined}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
           "list-none",
-          !outline && skipOffscreenClassName,
+          !outline && !delegatedExpanded && skipOffscreenClassName,
           sortable?.isDragging && "relative z-20",
           props.followsGroupDrag && "z-20 bg-sidebar",
           // A dragged row sits at the depth the drop gives it.
@@ -2018,6 +2095,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
             {multiline || !shows("issues") ? null : issueBadge}
+            {delegatedToggleButton}
             {isRegeneratingTitle ? (
               <span role="status" className="sr-only">
                 <T>Regenerating title</T>
@@ -2167,6 +2245,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </div>
           {multiline ? metaLine : null}
         </ThreadHoverCardTrigger>
+        {delegatedTreeNode}
       </li>
     );
   }
@@ -2175,16 +2254,22 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <li
       data-thread-item={threadKey}
       data-sidebar-section={props.section}
+      data-delegated-expanded={delegatedExpanded ? "" : undefined}
       {...sortableRootProps}
       {...(fileDropHandlers ?? {})}
       // The hints are the rendered heights inside py-0.5. Revealing the open thread measures rows
       // that have not rendered yet, so a hint off by a pixel lands it a pixel short per row above.
       className={cn(
-        "list-none py-0.5 [content-visibility:auto]",
+        "list-none py-0.5",
+        !delegatedExpanded && "[content-visibility:auto]",
         sortable?.isDragging && "relative z-20",
         props.dragInGroup && "ps-5",
       )}
-      style={{ ...sortableRootProps.style, containIntrinsicSize: `auto ${cardHeight}` }}
+      style={
+        delegatedExpanded
+          ? sortableRootProps.style
+          : { ...sortableRootProps.style, containIntrinsicSize: `auto ${cardHeight}` }
+      }
     >
       <ThreadHoverCardTrigger
         card={detailsTooltip}
@@ -2242,6 +2327,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {hostPressureIcon}
               {renderLine("top", topTokens.slice(leadingTopTokens))}
             </div>
+            {delegatedToggleButton}
             {sortable?.isDragging ? (
               dragDestination
             ) : (
@@ -2357,6 +2443,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           {metaLine}
         </div>
       </ThreadHoverCardTrigger>
+      {delegatedTreeNode}
     </li>
   );
 });

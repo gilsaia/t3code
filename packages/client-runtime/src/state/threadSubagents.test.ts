@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShell,
@@ -7,10 +7,18 @@ import type {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 
+import { scopedThreadKey, scopeThreadRef } from "../environment/scoped.ts";
+import { presentThreadShell, type EnvironmentThreadShell } from "./models.ts";
 import {
+  canExpandDelegatedTree,
+  deriveSidebarDelegatedChildren,
   deriveThreadSubagentsOverview,
   deriveThreadTurnSubagents,
+  formatDelegatedProviderModelLabel,
+  hasActiveDelegatedChildren,
   hasAnyThreadSubagents,
+  indexConnectedDelegatedChildren,
+  resolveDelegatedProviderDriver,
   resolveSubagentPillSegment,
   resolveSubagentStopTarget,
 } from "./threadSubagents.ts";
@@ -559,5 +567,458 @@ describe("deriveThreadSubagentsOverview", () => {
     });
     expect(overview.totalCount).toBe(4);
     expect(overview.settledCount).toBe(3);
+  });
+});
+
+function makePresentedShell(
+  environmentId: EnvironmentId,
+  overrides: Partial<OrchestrationV2ThreadShell> & { readonly id: ThreadId },
+): EnvironmentThreadShell {
+  const { id, ...rest } = overrides;
+  const source = {
+    id,
+    projectId: ProjectId.make("project-1"),
+    title: "Worker thread",
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    modelSelection: {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5.4",
+    },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    lineage: {
+      rootThreadId: id,
+      parentThreadId: null,
+      relationshipToParent: null,
+    },
+    forkedFrom: null,
+    activeProviderThreadId: null,
+    latestRunId: RunId.make("run-1"),
+    latestRunRequestedAt: at("2026-06-20T00:00:00.000Z"),
+    latestRunStartedAt: at("2026-06-20T00:00:01.000Z"),
+    latestRunCompletedAt: at("2026-06-20T00:00:10.000Z"),
+    activeRunId: null,
+    activityRunStartedAt: null,
+    activityRunStatus: null,
+    status: "idle",
+    pendingRuntimeRequest: null,
+    latestVisibleMessage: null,
+    latestUserMessageAt: at("2026-06-20T00:00:00.000Z"),
+    hasActionableProposedPlan: false,
+    pendingBackgroundTasks: [],
+    providerInstanceHistory: [ProviderInstanceId.make("codex")],
+    goal: null,
+    itemCount: 1,
+    visibleItemCount: 1,
+    createdAt: at("2026-06-20T00:00:00.000Z"),
+    updatedAt: at("2026-06-20T00:00:10.000Z"),
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    deletedAt: null,
+    ...rest,
+  } as unknown as OrchestrationV2ThreadShell;
+  return presentThreadShell(environmentId, source);
+}
+
+describe("sidebar cross-machine delegated tree helpers", () => {
+  const macEnv = EnvironmentId.make("env-mac");
+  const linuxEnv = EnvironmentId.make("env-linux");
+  const parentId = ThreadId.make("commander-1");
+  const parentRef = scopeThreadRef(macEnv, parentId);
+  const parentKey = scopedThreadKey(parentRef);
+  const envLabels = new Map<EnvironmentId, string>([
+    [macEnv, "Mac mini"],
+    [linuxEnv, "Linux-Dev (.15)"],
+  ]);
+
+  it("indexes local subagents and remote delegatedFrom children while excluding side chats and archived threads", () => {
+    const localChild = makePresentedShell(macEnv, {
+      id: ThreadId.make("local-worker"),
+      title: "Subagent: Local worker",
+      lineage: {
+        rootThreadId: parentId,
+        parentThreadId: parentId,
+        relationshipToParent: "subagent",
+      },
+    });
+    const remoteChild = makePresentedShell(linuxEnv, {
+      id: ThreadId.make("remote-worker"),
+      title: "Build on Linux",
+      delegatedFrom: {
+        environmentId: macEnv,
+        threadId: parentId,
+        title: "Commander",
+      },
+    });
+    const sideChat = makePresentedShell(macEnv, {
+      id: ThreadId.make("side-chat"),
+      lineage: {
+        rootThreadId: parentId,
+        parentThreadId: parentId,
+        relationshipToParent: "subagent",
+        sideChat: true,
+      },
+    });
+    const archivedRemote = makePresentedShell(linuxEnv, {
+      id: ThreadId.make("archived-remote"),
+      archivedAt: at("2026-06-20T01:00:00.000Z"),
+      delegatedFrom: {
+        environmentId: macEnv,
+        threadId: parentId,
+        title: "Commander",
+      },
+    });
+
+    const indexed = indexConnectedDelegatedChildren([
+      localChild,
+      remoteChild,
+      sideChat,
+      archivedRemote,
+    ]);
+    expect(indexed.get(parentKey)?.map((shell) => `${shell.environmentId}:${shell.id}`)).toEqual([
+      `${macEnv}:local-worker`,
+      `${linuxEnv}:remote-worker`,
+    ]);
+  });
+
+  it("reconstructs remote and local agents in Case A (projection only) without misreading driver 'remote'", () => {
+    const remoteId = ThreadId.make("linux-task-1");
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [activeRun],
+        subagents: [
+          subagent({
+            id: "remote-1",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: remoteId,
+              label: "Linux-Dev (.15)",
+              title: "Sidebar implementation",
+              runId: RunId.make("remote-run-1"),
+            },
+            title: "Implement sidebar tree",
+            model: "gemini-3-pro",
+            executedModel: "Gemini Neon (High)",
+            status: "running",
+            startedAt: at("2026-06-20T00:01:00.000Z"),
+            updatedAt: at("2026-06-20T00:02:00.000Z"),
+          }),
+          subagent({
+            id: "local-native",
+            origin: "provider_native",
+            driver: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            childThreadId: null,
+            title: "Audit types",
+            model: "claude-sonnet-4-5",
+            status: "completed",
+            startedAt: at("2026-06-20T00:00:00.000Z"),
+            completedAt: at("2026-06-20T00:00:30.000Z"),
+            updatedAt: at("2026-06-20T00:00:30.000Z"),
+          }),
+        ],
+      },
+      connectedChildren: [],
+    });
+
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      key: scopedThreadKey(scopeThreadRef(linuxEnv, remoteId)),
+      environmentId: linuxEnv,
+      threadId: remoteId,
+      isRemote: true,
+      environmentLabel: "Linux-Dev (.15)",
+      title: "Implement sidebar tree",
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      modelSlug: "Gemini Neon (High)",
+      status: "running",
+      statusTone: "working",
+      active: true,
+      remoteChild: {
+        environmentId: linuxEnv,
+        threadId: remoteId,
+        label: "Linux-Dev (.15)",
+      },
+    });
+    expect(rows[1]).toMatchObject({
+      key: "subagent:local-native",
+      isRemote: false,
+      threadId: null,
+      status: "completed",
+      statusTone: "done",
+      active: false,
+    });
+  });
+
+  it("merges Case A projection and Case B connected shells once per scoped key and keeps identical threadIds across machines distinct", () => {
+    const sharedId = ThreadId.make("shared-thread-id");
+    const rolledBackLocalRun = run("run-rb", "rolled_back");
+    const remoteShell = makePresentedShell(linuxEnv, {
+      id: sharedId,
+      title: "Linux build worker",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5.4",
+      },
+      status: "running",
+      activityRunStatus: "running",
+      activityRunStartedAt: at("2026-06-20T00:05:00.000Z"),
+      latestRunRequestedAt: at("2026-06-20T00:05:00.000Z"),
+      latestRunStartedAt: at("2026-06-20T00:05:00.000Z"),
+      latestRunCompletedAt: null,
+      updatedAt: at("2026-06-20T00:05:15.000Z"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const localShell = makePresentedShell(macEnv, {
+      id: sharedId,
+      title: "Local rolled-back child",
+      lineage: {
+        rootThreadId: parentId,
+        parentThreadId: parentId,
+        relationshipToParent: "subagent",
+      },
+    });
+    const localLiveShell = makePresentedShell(macEnv, {
+      id: ThreadId.make("local-live"),
+      title: "Local live child",
+      lineage: {
+        rootThreadId: parentId,
+        parentThreadId: parentId,
+        relationshipToParent: "subagent",
+      },
+    });
+
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [rolledBackLocalRun, activeRun],
+        subagents: [
+          subagent({
+            id: "rb-local",
+            runId: RunId.make("run-rb"),
+            childThreadId: sharedId,
+            status: "completed",
+          }),
+          subagent({
+            id: "remote-follow-1",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: sharedId,
+              label: "Linux-Dev (.15)",
+            },
+            title: "Old remote task",
+            status: "completed",
+            startedAt: at("2026-06-20T00:01:00.000Z"),
+            completedAt: at("2026-06-20T00:02:00.000Z"),
+            updatedAt: at("2026-06-20T00:02:00.000Z"),
+          }),
+          subagent({
+            id: "remote-follow-2",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: sharedId,
+              label: "Linux-Dev (.15)",
+            },
+            title: "Follow-up remote task",
+            status: "completed",
+            startedAt: at("2026-06-20T00:03:00.000Z"),
+            completedAt: at("2026-06-20T00:04:00.000Z"),
+            updatedAt: at("2026-06-20T00:04:00.000Z"),
+          }),
+        ],
+      },
+      connectedChildren: [remoteShell, localShell, localLiveShell],
+      environmentLabelById: envLabels,
+    });
+
+    // Local rolled-back shell with `sharedId` is excluded, while remote shell with the same
+    // `sharedId` is preserved and merged once with both follow-up delegation records.
+    expect(rows.map((row) => row.key)).toEqual([
+      scopedThreadKey(scopeThreadRef(linuxEnv, sharedId)),
+      scopedThreadKey(scopeThreadRef(macEnv, ThreadId.make("local-live"))),
+    ]);
+    // Connected shell is live (running at 00:05), overriding the older settled projection record.
+    expect(rows[0]).toMatchObject({
+      title: "Linux build worker",
+      status: "running",
+      statusTone: "working",
+      active: true,
+      startedAt: "2026-06-20T00:05:00.000Z",
+      completedAt: null,
+    });
+  });
+
+  it("keeps newly dispatched running projection status when connected shell only reflects an older run", () => {
+    const remoteId = ThreadId.make("remote-followup");
+    const staleRemoteShell = makePresentedShell(linuxEnv, {
+      id: remoteId,
+      title: "Remote worker",
+      status: "idle",
+      latestRunId: RunId.make("remote-run-1"),
+      latestRunRequestedAt: at("2026-06-20T00:01:00.000Z"),
+      latestRunStartedAt: at("2026-06-20T00:01:05.000Z"),
+      latestRunCompletedAt: at("2026-06-20T00:02:00.000Z"),
+      updatedAt: at("2026-06-20T00:02:00.000Z"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [activeRun],
+        subagents: [
+          subagent({
+            id: "dispatch-2",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: remoteId,
+              label: "Linux-Dev (.15)",
+              runId: RunId.make("remote-run-2"),
+            },
+            status: "running",
+            startedAt: at("2026-06-20T00:05:00.000Z"),
+            updatedAt: at("2026-06-20T00:05:01.000Z"),
+          }),
+        ],
+      },
+      connectedChildren: [staleRemoteShell],
+      environmentLabelById: envLabels,
+    });
+
+    expect(rows[0]).toMatchObject({
+      status: "running",
+      statusTone: "working",
+      active: true,
+      startedAt: "2026-06-20T00:05:00.000Z",
+    });
+  });
+
+  it("prefers connected shell terminal status when it settled the exact delegated remote run", () => {
+    const remoteId = ThreadId.make("remote-done");
+    const remoteRunId = RunId.make("remote-run-7");
+    const settledShell = makePresentedShell(linuxEnv, {
+      id: remoteId,
+      status: "failed",
+      latestRunId: remoteRunId,
+      latestRunRequestedAt: at("2026-06-20T00:05:00.000Z"),
+      latestRunStartedAt: at("2026-06-20T00:05:01.000Z"),
+      latestRunCompletedAt: at("2026-06-20T00:05:30.000Z"),
+      updatedAt: at("2026-06-20T00:05:30.000Z"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [activeRun],
+        subagents: [
+          subagent({
+            id: "dispatch-7",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: remoteId,
+              label: "Linux-Dev (.15)",
+              runId: remoteRunId,
+            },
+            status: "running",
+            startedAt: at("2026-06-20T00:05:00.000Z"),
+            updatedAt: at("2026-06-20T00:05:05.000Z"),
+          }),
+        ],
+      },
+      connectedChildren: [settledShell],
+      environmentLabelById: envLabels,
+    });
+
+    expect(rows[0]).toMatchObject({
+      status: "failed",
+      statusTone: "failed",
+      active: false,
+      completedAt: "2026-06-20T00:05:30.000Z",
+    });
+  });
+
+  it("formats provider/model labels cleanly without ever leaking driver 'remote'", () => {
+    expect(resolveDelegatedProviderDriver("codex_work", ProviderDriverKind.make("remote"))).toBe(
+      "codex",
+    );
+    expect(resolveDelegatedProviderDriver("remote", ProviderDriverKind.make("remote"))).toBeNull();
+    expect(
+      formatDelegatedProviderModelLabel({
+        providerInstanceId: "codex",
+        modelSlug: "gpt-5.4",
+        driverKind: ProviderDriverKind.make("remote"),
+      }),
+    ).toEqual({
+      driverKind: "codex",
+      providerLabel: "Codex",
+      modelLabel: "GPT-5.4",
+      combinedLabel: "Codex · GPT-5.4",
+    });
+    expect(
+      formatDelegatedProviderModelLabel({
+        providerInstanceId: "claudeAgent",
+        modelSlug: "claude-sonnet-4-5",
+      }),
+    ).toEqual({
+      driverKind: "claudeAgent",
+      providerLabel: "Claude",
+      modelLabel: "Claude Sonnet 4.5",
+      combinedLabel: "Claude Sonnet 4.5",
+    });
+  });
+
+  it("detects expandable and active parent rows from shell signals without projection reads", () => {
+    const idleParent = {
+      runningSubagentCount: 0,
+      remoteWorking: false,
+      pendingBackgroundTasks: [],
+    };
+    const activeShell = makePresentedShell(linuxEnv, {
+      id: ThreadId.make("live-child"),
+      status: "running",
+      activityRunStatus: "running",
+    });
+    const doneShell = makePresentedShell(linuxEnv, {
+      id: ThreadId.make("done-child"),
+      status: "idle",
+    });
+
+    expect(hasActiveDelegatedChildren(idleParent, [])).toBe(false);
+    expect(canExpandDelegatedTree(idleParent, [])).toBe(false);
+    expect(canExpandDelegatedTree(idleParent, [], true)).toBe(true);
+    expect(canExpandDelegatedTree(idleParent, [doneShell])).toBe(true);
+    expect(hasActiveDelegatedChildren(idleParent, [doneShell])).toBe(false);
+    expect(hasActiveDelegatedChildren(idleParent, [activeShell])).toBe(true);
+    expect(hasActiveDelegatedChildren({ ...idleParent, runningSubagentCount: 1 }, [])).toBe(true);
+    expect(
+      hasActiveDelegatedChildren(
+        {
+          ...idleParent,
+          pendingBackgroundTasks: [{ taskId: "t1", kind: "subagent" }],
+        },
+        [],
+      ),
+    ).toBe(true);
   });
 });
