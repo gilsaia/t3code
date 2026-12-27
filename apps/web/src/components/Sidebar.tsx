@@ -80,10 +80,14 @@ import {
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import {
+  buildParentDelegatedSignalSignature,
   collectArchivedDelegatedChildKeys,
   indexConnectedDelegatedChildren,
   partitionProjectionSubagents,
+  ratchetKnownDelegatedSnapshots,
   resolveParentDelegatedPresentation,
+  updateKnownDelegatedSnapshot,
+  updateRenderedDelegatedLayout,
   type AuthoritativeDelegatedSnapshot,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
@@ -1314,42 +1318,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   const handleDelegatedLayoutChange = useStableCallback(
     (parentKey: string, snapshot: SidebarDelegatedLayoutSnapshot | null) => {
-      setRenderedDelegatedLayoutByKey((current) => {
-        if (snapshot === null) {
-          if (!current.has(parentKey)) return current;
-          const next = new Map(current);
-          next.delete(parentKey);
-          return next;
-        }
-        const token = snapshot.loading
-          ? "loading"
-          : `ready:${snapshot.count}:${snapshot.signature}`;
-        if (current.get(parentKey) === token) return current;
-        const next = new Map(current);
-        next.set(parentKey, token);
-        return next;
-      });
-      // Do not clear a previously known parent to 0 while its Case A projection is still hydrating.
-      if (snapshot === null || (!snapshot.authoritative && snapshot.count === 0)) return;
-      setKnownDelegatedByKey((current) => {
-        const prior = current.get(parentKey);
-        if (
-          prior?.count === snapshot.count &&
-          prior.activeCount === snapshot.activeCount &&
-          prior.signature === snapshot.signature &&
-          prior.rawConnectedSignature === snapshot.rawConnectedSignature
-        ) {
-          return current;
-        }
-        const next = new Map(current);
-        next.set(parentKey, {
-          count: snapshot.count,
-          activeCount: snapshot.activeCount,
-          signature: snapshot.signature,
-          rawConnectedSignature: snapshot.rawConnectedSignature,
-        });
-        return next;
-      });
+      setRenderedDelegatedLayoutByKey((current) =>
+        updateRenderedDelegatedLayout(current, parentKey, snapshot),
+      );
+      setKnownDelegatedByKey((current) =>
+        updateKnownDelegatedSnapshot(current, parentKey, snapshot),
+      );
     },
   );
   const handleBeforeDelegatedNavigate = useStableCallback(() => {
@@ -2765,15 +2739,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       cancelThreadDrag();
     }
   }, [cancelThreadDrag, dragState, sidebarListItems]);
+  const ratchetedKnownDelegatedByKey = ratchetKnownDelegatedSnapshots({
+    current: knownDelegatedByKey,
+    threadByKey,
+    connectedByParent: connectedDelegatedByParent,
+    connectedEnvironmentIds: connectedEnvironmentIdSet,
+  });
+  let effectiveKnownDelegatedByKey = knownDelegatedByKey;
+  if (ratchetedKnownDelegatedByKey !== knownDelegatedByKey) {
+    setKnownDelegatedByKey(ratchetedKnownDelegatedByKey);
+    effectiveKnownDelegatedByKey = ratchetedKnownDelegatedByKey;
+  }
   const resolveDelegatedState = (thread: EnvironmentThreadShell, threadKey: string) => {
     const connectedChildren = connectedDelegatedByParent.get(threadKey) ?? EMPTY_THREADS;
-    const known = knownDelegatedByKey.get(threadKey);
+    const known = effectiveKnownDelegatedByKey.get(threadKey);
     const presentation = resolveParentDelegatedPresentation({
       thread,
       connectedChildren,
       connectedEnvironmentIds: connectedEnvironmentIdSet,
       authoritativeSnapshot: known,
-      expandedNow: renderedDelegatedLayoutByKey.has(threadKey),
       routeHasProjectionSubagents:
         threadKey === routeRowThreadKey && routeRowHasProjectionSubagents,
     });
@@ -2785,6 +2769,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       canExpand: presentation.canExpand,
       expanded,
       badgeCount: presentation.badgeCount,
+      parentSignalSignature: expanded ? buildParentDelegatedSignalSignature(thread) : undefined,
       knownSignature: known?.signature ?? "",
     };
   };
@@ -4393,6 +4378,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           delegatedExpanded={delegatedState.expanded}
                           hasActiveDelegated={delegatedState.hasActive}
                           delegatedBadgeCount={delegatedState.badgeCount}
+                          delegatedParentSignalSignature={
+                            delegatedState.expanded
+                              ? delegatedState.parentSignalSignature
+                              : undefined
+                          }
                           connectedDelegatedChildren={
                             delegatedState.expanded ? delegatedState.connectedChildren : undefined
                           }

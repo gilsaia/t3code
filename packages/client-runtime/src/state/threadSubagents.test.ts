@@ -14,6 +14,8 @@ import { threadKey } from "./entities.ts";
 import { presentThreadShell, type EnvironmentThreadShell } from "./models.ts";
 import { applyShellStreamEventsWithStatus } from "./shellReducer.ts";
 import {
+  buildConnectedDelegatedSignature,
+  buildParentDelegatedSignalSignature,
   canExpandDelegatedTree,
   collectArchivedDelegatedChildKeys,
   deriveDelegatedEnvironmentShellAuthority,
@@ -24,11 +26,16 @@ import {
   hasActiveDelegatedChildren,
   hasAnyThreadSubagents,
   indexConnectedDelegatedChildren,
+  makeDelegatedEnvironmentShellAuthoritySelector,
   normalizeExcludedDelegatedKeys,
+  ratchetKnownDelegatedSnapshots,
   resolveDelegatedProviderDriver,
   resolveParentDelegatedPresentation,
   resolveSubagentPillSegment,
   resolveSubagentStopTarget,
+  updateKnownDelegatedSnapshot,
+  updateRenderedDelegatedLayout,
+  type AuthoritativeDelegatedSnapshot,
 } from "./threadSubagents.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
@@ -1621,16 +1628,17 @@ describe("sidebar cross-machine delegated tree helpers", () => {
       pendingBackgroundTasks: [],
     };
 
+    const connectedEnvs = new Set([macEnv, linuxEnv]);
     // Authoritative snapshot resolved to 0 merged rows for the rolled-back shell: suppress ghost disclosure/badge.
     const rolledBackPresentation = resolveParentDelegatedPresentation({
       thread: { runningSubagentCount: 0, remoteWorking: false, pendingBackgroundTasks: [] },
       connectedChildren: [rolledBackShell],
-      connectedEnvironmentIds: new Set([macEnv, linuxEnv]),
+      connectedEnvironmentIds: connectedEnvs,
       authoritativeSnapshot: {
         count: 0,
         activeCount: 0,
         signature: "",
-        rawConnectedSignature: scopedThreadKey(scopeThreadRef(linuxEnv, rolledBackShell.id)),
+        rawConnectedSignature: buildConnectedDelegatedSignature([rolledBackShell], connectedEnvs),
       },
     });
     expect(rolledBackPresentation).toEqual({
@@ -1651,5 +1659,564 @@ describe("sidebar cross-machine delegated tree helpers", () => {
       hasActive: false,
       badgeCount: 1,
     });
+  });
+
+  it("stabilizes mount -> settle (activeCount: 0) -> auto-collapse without oscillation when parent runningSubagentCount lags", () => {
+    const settledChild = makePresentedShell(linuxEnv, {
+      id: ThreadId.make("settled-child"),
+      status: "idle",
+      latestRunId: RunId.make("child-run-1"),
+      latestRunCompletedAt: at("2026-06-20T00:02:00.000Z"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const connectedEnvs = new Set([macEnv, linuxEnv]);
+    let parentThread = makePresentedShell(macEnv, {
+      id: parentId,
+      status: "running",
+      activeRunId: RunId.make("parent-turn-1"),
+      latestRunId: RunId.make("parent-turn-1"),
+      runningSubagentCount: 1,
+    });
+
+    let knownByKey: ReadonlyMap<string, AuthoritativeDelegatedSnapshot> = new Map();
+    let renderedLayoutByKey: ReadonlyMap<string, string> = new Map();
+    let treeMounted = false;
+    let mountCount = 0;
+    let unmountCount = 0;
+
+    const runRenderCycle = () => {
+      const ratcheted = ratchetKnownDelegatedSnapshots({
+        current: knownByKey,
+        threadByKey: new Map([[parentKey, parentThread]]),
+        connectedByParent: new Map([[parentKey, [settledChild]]]),
+        connectedEnvironmentIds: connectedEnvs,
+      });
+      if (ratcheted !== knownByKey) knownByKey = ratcheted;
+
+      const presentation = resolveParentDelegatedPresentation({
+        thread: parentThread,
+        connectedChildren: [settledChild],
+        connectedEnvironmentIds: connectedEnvs,
+        authoritativeSnapshot: knownByKey.get(parentKey),
+      });
+      const shouldExpand = presentation.canExpand && presentation.hasActive;
+
+      if (shouldExpand && !treeMounted) {
+        treeMounted = true;
+        mountCount += 1;
+        const rows = deriveSidebarDelegatedChildren({
+          parentRef,
+          projection: { runs: [activeRun], subagents: [] },
+          connectedChildren: [settledChild],
+          connectedEnvironmentIds: connectedEnvs,
+        });
+        const snapshot = {
+          count: rows.length,
+          activeCount: rows.filter((row) => row.active).length,
+          signature: rows.map((row) => row.key).join("|"),
+          rawConnectedSignature: buildConnectedDelegatedSignature([settledChild], connectedEnvs),
+          parentSignalSignature: buildParentDelegatedSignalSignature(parentThread),
+          loading: false,
+          authoritative: true,
+        };
+        renderedLayoutByKey = updateRenderedDelegatedLayout(
+          renderedLayoutByKey,
+          parentKey,
+          snapshot,
+        );
+        knownByKey = updateKnownDelegatedSnapshot(knownByKey, parentKey, snapshot);
+        return true;
+      }
+      if (!shouldExpand && treeMounted) {
+        treeMounted = false;
+        unmountCount += 1;
+        renderedLayoutByKey = updateRenderedDelegatedLayout(renderedLayoutByKey, parentKey, null);
+        knownByKey = updateKnownDelegatedSnapshot(knownByKey, parentKey, null);
+        return true;
+      }
+      return false;
+    };
+
+    let iterations = 0;
+    while (runRenderCycle() && iterations < 10) {
+      iterations += 1;
+    }
+
+    expect(iterations).toBe(2);
+    expect(mountCount).toBe(1);
+    expect(unmountCount).toBe(1);
+    expect(treeMounted).toBe(false);
+    expect(renderedLayoutByKey.has(parentKey)).toBe(false);
+    expect(knownByKey.get(parentKey)).toMatchObject({ count: 1, activeCount: 0 });
+
+    // Re-evaluating while parent shell still reports runningSubagentCount === 1 remains collapsed.
+    expect(runRenderCycle()).toBe(false);
+    expect(mountCount).toBe(1);
+
+    // Lagging parent shell catches up to 0: ratchets idle parent signal without re-mounting.
+    parentThread = makePresentedShell(macEnv, {
+      id: parentId,
+      status: "running",
+      activeRunId: RunId.make("parent-turn-1"),
+      latestRunId: RunId.make("parent-turn-1"),
+      runningSubagentCount: 0,
+    });
+    expect(runRenderCycle()).toBe(false);
+    expect(mountCount).toBe(1);
+
+    // A brand-new subagent starting later in the same parent turn invalidates the ratcheted snapshot.
+    parentThread = makePresentedShell(macEnv, {
+      id: parentId,
+      status: "running",
+      activeRunId: RunId.make("parent-turn-1"),
+      latestRunId: RunId.make("parent-turn-1"),
+      runningSubagentCount: 1,
+    });
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: parentThread,
+        connectedChildren: [settledChild],
+        connectedEnvironmentIds: connectedEnvs,
+        authoritativeSnapshot: knownByKey.get(parentKey),
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: true,
+      badgeCount: 1,
+    });
+  });
+
+  it("invalidates collapsed snapshots when an existing child starts a new run or disconnects, and strips live activity/timers from disconnected shell-only children", () => {
+    const childId = ThreadId.make("reused-remote-child");
+    const connectedEnvs = new Set([macEnv, linuxEnv]);
+    const idleParent = {
+      runningSubagentCount: 0,
+      remoteWorking: false,
+      pendingBackgroundTasks: [],
+    };
+    const settledRun1Shell = makePresentedShell(linuxEnv, {
+      id: childId,
+      status: "idle",
+      activeRunId: null,
+      latestRunId: RunId.make("run-1"),
+      latestRunRequestedAt: at("2026-06-20T00:01:00.000Z"),
+      latestRunStartedAt: at("2026-06-20T00:01:01.000Z"),
+      latestRunCompletedAt: at("2026-06-20T00:02:00.000Z"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const collapsedSettledSnapshot: AuthoritativeDelegatedSnapshot = {
+      count: 1,
+      activeCount: 0,
+      signature: scopedThreadKey(scopeThreadRef(linuxEnv, childId)),
+      rawConnectedSignature: buildConnectedDelegatedSignature([settledRun1Shell], connectedEnvs),
+      parentSignalSignature: buildParentDelegatedSignalSignature(idleParent),
+    };
+
+    // (a) Existing child starts run-2 while parent is collapsed -> invalidates cached snapshot and activates.
+    const activeRun2Shell = makePresentedShell(linuxEnv, {
+      id: childId,
+      status: "running",
+      activityRunStatus: "running",
+      activeRunId: RunId.make("run-2"),
+      activityRunStartedAt: at("2026-06-20T00:05:00.000Z"),
+      latestRunId: RunId.make("run-2"),
+      latestRunRequestedAt: at("2026-06-20T00:05:00.000Z"),
+      latestRunStartedAt: at("2026-06-20T00:05:00.000Z"),
+      latestRunCompletedAt: null,
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [activeRun2Shell],
+        connectedEnvironmentIds: connectedEnvs,
+        authoritativeSnapshot: collapsedSettledSnapshot,
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: true,
+      badgeCount: 1,
+    });
+
+    // If collapsed while active and the child's environment disconnects, cached activeCount is invalidated.
+    const collapsedActiveSnapshot: AuthoritativeDelegatedSnapshot = {
+      count: 1,
+      activeCount: 1,
+      signature: scopedThreadKey(scopeThreadRef(linuxEnv, childId)),
+      rawConnectedSignature: buildConnectedDelegatedSignature([activeRun2Shell], connectedEnvs),
+      parentSignalSignature: buildParentDelegatedSignalSignature(idleParent),
+    };
+    const disconnectedActiveShell: EnvironmentThreadShell = {
+      ...activeRun2Shell,
+      connectionPhase: "offline",
+    };
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [disconnectedActiveShell],
+        connectedEnvironmentIds: new Set([macEnv]),
+        authoritativeSnapshot: collapsedActiveSnapshot,
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: false,
+      badgeCount: 1,
+    });
+
+    // (b) Shell-only disconnected child loses live running status/badge and ticking startedAt timer,
+    // while terminal outcomes on disconnected shells remain intact.
+    const terminalOfflineId = ThreadId.make("terminal-offline-child");
+    const terminalOfflineShell: EnvironmentThreadShell = {
+      ...settledRun1Shell,
+      id: terminalOfflineId,
+      source: { ...settledRun1Shell.source, id: terminalOfflineId },
+      connectionPhase: "offline",
+    };
+    const shellOnlyRows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: null,
+      connectedChildren: [disconnectedActiveShell, terminalOfflineShell],
+      connectedEnvironmentIds: new Set([macEnv]),
+      environmentLabelById: envLabels,
+    });
+    const shellOnlyById = new Map(shellOnlyRows.map((row) => [row.threadId, row]));
+    expect(shellOnlyById.get(childId)).toMatchObject({
+      status: "idle",
+      statusTone: "stopped",
+      active: false,
+      startedAt: null,
+      completedAt: null,
+    });
+    expect(shellOnlyById.get(terminalOfflineId)).toMatchObject({
+      status: "completed",
+      statusTone: "done",
+      active: false,
+      completedAt: "2026-06-20T00:02:00.000Z",
+    });
+  });
+
+  it("keeps pending follow-up run B pending when older settled run A has a later timestamp from a fast remote clock", () => {
+    const identifiedRemoteId = ThreadId.make("remote-skew-identified");
+    const queuedNoRunIdRemoteId = ThreadId.make("remote-skew-queued");
+
+    const makeFastSettledShell = (id: ThreadId) =>
+      makePresentedShell(linuxEnv, {
+        id,
+        status: "idle",
+        activeRunId: null,
+        activityRunStatus: null,
+        activityRunStartedAt: null,
+        latestRunId: RunId.make("remote-run-A"),
+        latestRunRequestedAt: at("2026-06-20T00:11:00.000Z"),
+        latestRunStartedAt: at("2026-06-20T00:11:01.000Z"),
+        latestRunCompletedAt: at("2026-06-20T00:12:00.000Z"),
+        updatedAt: at("2026-06-20T00:12:00.000Z"),
+        delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+      });
+
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [activeRun],
+        subagents: [
+          subagent({
+            id: "run-b-identified",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: identifiedRemoteId,
+              label: "Linux-Dev (.15)",
+              runId: RunId.make("remote-run-B"),
+            },
+            status: "pending",
+            startedAt: null,
+            updatedAt: at("2026-06-20T00:05:00.000Z"),
+          }),
+          subagent({
+            id: "run-a-prior",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: queuedNoRunIdRemoteId,
+              label: "Linux-Dev (.15)",
+              runId: RunId.make("remote-run-A"),
+            },
+            remoteResultRunId: RunId.make("remote-run-A"),
+            status: "completed",
+            startedAt: at("2026-06-20T00:01:00.000Z"),
+            completedAt: at("2026-06-20T00:02:00.000Z"),
+            updatedAt: at("2026-06-20T00:02:00.000Z"),
+          }),
+          subagent({
+            id: "run-b-queued-no-id-yet",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: queuedNoRunIdRemoteId,
+              label: "Linux-Dev (.15)",
+            },
+            status: "pending",
+            startedAt: null,
+            updatedAt: at("2026-06-20T00:05:00.000Z"),
+          }),
+        ],
+      },
+      connectedChildren: [
+        makeFastSettledShell(identifiedRemoteId),
+        makeFastSettledShell(queuedNoRunIdRemoteId),
+      ],
+      connectedEnvironmentIds: new Set([macEnv, linuxEnv]),
+      environmentLabelById: envLabels,
+    });
+
+    const byId = new Map(rows.map((row) => [row.threadId, row]));
+    expect(byId.get(identifiedRemoteId)).toMatchObject({
+      status: "pending",
+      statusTone: "working",
+      active: true,
+      startedAt: null,
+      completedAt: null,
+    });
+    expect(byId.get(queuedNoRunIdRemoteId)).toMatchObject({
+      status: "pending",
+      statusTone: "working",
+      active: true,
+      startedAt: null,
+      completedAt: null,
+    });
+  });
+
+  it("enforces explicit removal and archive evidence across live, cached, and synchronizing shell states", () => {
+    const removedViaDeltaId = ThreadId.make("remote-removed-delta");
+    const archivedInSnapshotId = ThreadId.make("remote-archived-list");
+    const initialShell = makePresentedShell(linuxEnv, {
+      id: removedViaDeltaId,
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const archivedShell = makePresentedShell(linuxEnv, {
+      id: archivedInSnapshotId,
+      archivedAt: at("2026-06-20T00:06:00.000Z"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const initialSnapshot: OrchestrationV2ShellSnapshot = {
+      schemaVersion: 1,
+      snapshotSequence: 20,
+      eventLogId: "log-linux",
+      projects: [],
+      threads: [initialShell.source],
+      archivedThreads: [archivedShell.source],
+    };
+    const { snapshot: afterRemoval } = applyShellStreamEventsWithStatus(initialSnapshot, [
+      {
+        kind: "thread.removed",
+        sequence: 21,
+        location: "active",
+        threadId: removedViaDeltaId,
+      },
+    ]);
+    const projection = {
+      runs: [finishedRun],
+      subagents: [
+        subagent({
+          id: "delta-removed-sub",
+          driver: ProviderDriverKind.make("remote"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          childThreadId: null,
+          remoteChild: {
+            environmentId: linuxEnv,
+            threadId: removedViaDeltaId,
+            label: "Linux-Dev (.15)",
+          },
+          status: "completed",
+        }),
+        subagent({
+          id: "archived-list-sub",
+          driver: ProviderDriverKind.make("remote"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          childThreadId: null,
+          remoteChild: {
+            environmentId: linuxEnv,
+            threadId: archivedInSnapshotId,
+            label: "Linux-Dev (.15)",
+          },
+          status: "completed",
+        }),
+      ],
+    };
+
+    for (const status of ["live", "cached", "synchronizing"] as const) {
+      const authority = deriveDelegatedEnvironmentShellAuthority([
+        [
+          linuxEnv,
+          {
+            status,
+            removedAt: new Map([[removedViaDeltaId, 21]]),
+            snapshot: Option.some(afterRemoval),
+          },
+        ],
+      ]);
+      const rows = deriveSidebarDelegatedChildren({
+        parentRef,
+        projection,
+        connectedChildren: [],
+        environmentShellAuthority: authority,
+      });
+      expect(rows).toHaveLength(0);
+    }
+  });
+
+  it("treats routeHasProjectionSubagents as a pre-hydration hint and hides empty disclosure once an authoritative 0 snapshot exists", () => {
+    const idleParent = {
+      runningSubagentCount: 0,
+      remoteWorking: false,
+      pendingBackgroundTasks: [],
+    };
+    const connectedEnvs = new Set([macEnv, linuxEnv]);
+
+    // Before an authoritative snapshot exists, route projection eligibility hints disclosure.
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        authoritativeSnapshot: null,
+        routeHasProjectionSubagents: true,
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: false,
+      badgeCount: 0,
+    });
+
+    // Once authoritative snapshot resolves to 0 rows, respect 0 and hide empty disclosure.
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        authoritativeSnapshot: {
+          count: 0,
+          activeCount: 0,
+          signature: "",
+          rawConnectedSignature: "",
+          parentSignalSignature: buildParentDelegatedSignalSignature(idleParent),
+        },
+        routeHasProjectionSubagents: true,
+      }),
+    ).toEqual({
+      canExpand: false,
+      hasActive: false,
+      badgeCount: 0,
+    });
+  });
+
+  it("stabilizes delegated environment shell authority references across unrelated shell updates", () => {
+    const selectAuthority = makeDelegatedEnvironmentShellAuthoritySelector();
+    const threadA = makePresentedShell(linuxEnv, { id: ThreadId.make("child-a") }).source;
+    const threadB = makePresentedShell(macEnv, { id: ThreadId.make("parent-b") }).source;
+    const removedId = ThreadId.make("removed-x");
+
+    const linuxSnapshot1: OrchestrationV2ShellSnapshot = {
+      schemaVersion: 1,
+      snapshotSequence: 1,
+      eventLogId: "log-linux",
+      projects: [],
+      threads: [threadA],
+      archivedThreads: [],
+      olderSettled: {
+        before: "2026-06-20T00:01:00.000Z",
+        asOfSequence: 1,
+        counts: [{ projectId: ProjectId.make("project-1"), count: 2 }],
+      },
+    };
+    const macSnapshot1: OrchestrationV2ShellSnapshot = {
+      schemaVersion: 1,
+      snapshotSequence: 1,
+      eventLogId: "log-mac",
+      projects: [],
+      threads: [threadB],
+      archivedThreads: [],
+    };
+
+    const first = selectAuthority([
+      [
+        linuxEnv,
+        {
+          status: "live",
+          removedAt: new Map([[removedId, 1]]),
+          snapshot: Option.some(linuxSnapshot1),
+        },
+      ],
+      [
+        macEnv,
+        {
+          status: "live",
+          removedAt: new Map(),
+          snapshot: Option.some(macSnapshot1),
+        },
+      ],
+    ]);
+
+    // Streaming updates replace thread objects, arrays, and removedAt map without changing membership.
+    const linuxSnapshot2: OrchestrationV2ShellSnapshot = {
+      ...linuxSnapshot1,
+      snapshotSequence: 2,
+      threads: [{ ...threadA, itemCount: 99, title: "Updated title" }],
+      archivedThreads: [],
+    };
+    const second = selectAuthority([
+      [
+        linuxEnv,
+        {
+          status: "live",
+          removedAt: new Map([[removedId, 2]]),
+          snapshot: Option.some(linuxSnapshot2),
+        },
+      ],
+      [
+        macEnv,
+        {
+          status: "live",
+          removedAt: new Map(),
+          snapshot: Option.some(macSnapshot1),
+        },
+      ],
+    ]);
+
+    expect(second).toBe(first);
+    expect(second.liveEnvironments).toBe(first.liveEnvironments);
+    expect(second.removedScopedKeys).toBe(first.removedScopedKeys);
+    expect(second.liveEnvironments.get(linuxEnv)).toBe(first.liveEnvironments.get(linuxEnv));
+
+    // Membership change on macEnv updates outer map while reusing linuxEnv's entry reference.
+    const threadC = makePresentedShell(macEnv, { id: ThreadId.make("parent-c") }).source;
+    const third = selectAuthority([
+      [
+        linuxEnv,
+        {
+          status: "live",
+          removedAt: new Map([[removedId, 2]]),
+          snapshot: Option.some(linuxSnapshot2),
+        },
+      ],
+      [
+        macEnv,
+        {
+          status: "live",
+          removedAt: new Map(),
+          snapshot: Option.some({ ...macSnapshot1, threads: [threadB, threadC] }),
+        },
+      ],
+    ]);
+
+    expect(third).not.toBe(first);
+    expect(third.liveEnvironments.get(linuxEnv)).toBe(first.liveEnvironments.get(linuxEnv));
+    expect(third.removedScopedKeys).toBe(first.removedScopedKeys);
   });
 });

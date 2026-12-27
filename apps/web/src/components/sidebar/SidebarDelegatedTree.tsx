@@ -2,10 +2,12 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
+  buildConnectedDelegatedSignature,
   deriveSidebarDelegatedChildren,
   formatDelegatedProviderModelLabel,
   normalizeExcludedDelegatedKeys,
   type DelegatedChildStatusTone,
+  type DelegatedLayoutSnapshotUpdate,
   type SidebarDelegatedChildRow,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -70,18 +72,12 @@ function resolveStatusLabel(gt: ReturnType<typeof useGT>, tone: DelegatedChildSt
   }
 }
 
-export interface SidebarDelegatedLayoutSnapshot {
-  readonly count: number;
-  readonly activeCount: number;
-  readonly signature: string;
-  readonly rawConnectedSignature: string;
-  readonly loading: boolean;
-  readonly authoritative: boolean;
-}
+export type SidebarDelegatedLayoutSnapshot = DelegatedLayoutSnapshotUpdate;
 
 export interface SidebarDelegatedTreeProps {
   readonly parentRef: ScopedThreadRef;
   readonly parentKey: string;
+  readonly parentSignalSignature?: string | undefined;
   readonly connectedChildren: ReadonlyArray<EnvironmentThreadShell>;
   readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
   readonly excludedScopedKeys: ReadonlySet<string>;
@@ -184,7 +180,7 @@ function SidebarDelegatedChildItem(props: {
           {row.title}
         </span>
         <span className="shrink-0 text-3xs leading-tight text-secondary-label tabular-nums">
-          {row.startedAt !== null ? (
+          {row.startedAt !== null && (row.active || row.completedAt !== null) ? (
             <AgentElapsed
               agent={{
                 status: row.status,
@@ -291,7 +287,7 @@ function SidebarDelegatedChildItem(props: {
  */
 export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
   const messages = useMessages();
-  const { parentRef, parentKey, onDelegatedLayoutChange } = props;
+  const { parentRef, parentKey, parentSignalSignature, onDelegatedLayoutChange } = props;
   const projection = useAtomValue(environmentThreadDetails.subagentsSourceAtom(parentRef));
   const detailStatus = useAtomValue(environmentThreadDetails.statusAtom(parentRef));
   const childShellsComplete = useSubagentChildShellsComplete(parentRef);
@@ -317,14 +313,19 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
     resolve: messages,
   });
   const rowSignature = rows.map((row) => row.key).join("|");
-  const rawConnectedSignature = props.connectedChildren
-    .map((child) => scopedThreadKey(scopeThreadRef(child.environmentId, child.id)))
-    .toSorted()
-    .join("|");
+  const rawConnectedSignature = buildConnectedDelegatedSignature(
+    props.connectedChildren,
+    props.connectedEnvironmentIds,
+  );
   const activeCount = rows.filter((row) => row.active).length;
-  const authoritative =
-    rows.length > 0 || projection !== null || detailStatus === "live" || detailStatus === "deleted";
-  const loading = !authoritative && rows.length === 0;
+  const parentConnected = props.connectedEnvironmentIds.has(parentRef.environmentId);
+  const projectionHydrated =
+    projection !== null ||
+    detailStatus === "live" ||
+    detailStatus === "deleted" ||
+    !parentConnected;
+  const authoritative = projectionHydrated || activeCount > 0;
+  const loading = !projectionHydrated && rows.length === 0;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the parent sidebar list to refresh layout measurements and shift guard on placeholder/hydrated transitions and row changes
   useLayoutEffect(() => {
@@ -333,6 +334,7 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
       activeCount,
       signature: rowSignature,
       rawConnectedSignature,
+      parentSignalSignature,
       loading,
       authoritative,
     });
@@ -342,6 +344,7 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
     loading,
     onDelegatedLayoutChange,
     parentKey,
+    parentSignalSignature,
     rawConnectedSignature,
     rowSignature,
     rows.length,

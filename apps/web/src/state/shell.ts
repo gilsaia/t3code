@@ -10,7 +10,7 @@ import {
   type EnvironmentShellStatus,
 } from "@t3tools/client-runtime/state/shell";
 import {
-  deriveDelegatedEnvironmentShellAuthority,
+  makeDelegatedEnvironmentShellAuthoritySelector,
   type DelegatedEnvironmentShellAuthority,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import {
@@ -166,6 +166,8 @@ export const allReachableShellsLiveAtom = Atom.make((get) => {
   return true;
 }).pipe(Atom.withLabel("web-all-reachable-shells-live"));
 
+const selectDelegatedEnvironmentShellAuthority = makeDelegatedEnvironmentShellAuthoritySelector();
+
 /** Authoritative removal and live snapshot presence across enabled environments for expanded delegated trees. */
 export const delegatedEnvironmentShellAuthorityAtom = Atom.make(
   (get): DelegatedEnvironmentShellAuthority => {
@@ -173,6 +175,6 @@ export const delegatedEnvironmentShellAuthorityAtom = Atom.make(
     for (const environmentId of enabledEnvironmentIds(get(environmentCatalog.catalogValueAtom))) {
       states.push([environmentId, get(environmentShell.stateValueAtom(environmentId))]);
     }
-    return deriveDelegatedEnvironmentShellAuthority(states);
+    return selectDelegatedEnvironmentShellAuthority(states);
   },
 ).pipe(Atom.withLabel("web-delegated-environment-shell-authority"));
