@@ -174,7 +174,7 @@ import { useOwnerWindow } from "~/lib/ownerWindow";
 import { visibleClock } from "~/lib/visibleClock";
 import { useThreadHasUnsentDraft } from "../../composerDraftStore";
 import { useThreadIntentPrefetch } from "./useThreadIntentPrefetch";
-import { SidebarDelegatedTree } from "./SidebarDelegatedTree";
+import { SidebarDelegatedTree, type SidebarDelegatedLayoutSnapshot } from "./SidebarDelegatedTree";
 
 // The fields thread rows show. Provider status pushes refresh `checkedAt`,
 // status and auth on every provider; leaving those out keeps each
@@ -959,14 +959,19 @@ type SidebarThreadRowProps = {
   hasActiveDelegated?: boolean | undefined;
   delegatedBadgeCount?: number | undefined;
   connectedDelegatedChildren?: ReadonlyArray<EnvironmentThreadShell> | undefined;
+  connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
+  excludedDelegatedScopedKeys?: ReadonlySet<string> | undefined;
   activeDelegatedThreadKey?: string | null | undefined;
+  activeChildVisibleInDelegatedTree?: boolean | undefined;
   environmentLabelById?: ReadonlyMap<EnvironmentId, string> | undefined;
   environmentMachineById?: ReadonlyMap<EnvironmentId, EnvironmentMachineKind> | undefined;
   providerEntriesByEnvironment?:
     | ReadonlyMap<string, ReadonlyMap<string, SidebarProviderEntry>>
     | undefined;
   onToggleDelegated?: ((threadKey: string, currentlyExpanded: boolean) => void) | undefined;
-  onDelegatedChildCountChange?: ((parentKey: string, count: number) => void) | undefined;
+  onDelegatedLayoutChange?:
+    | ((parentKey: string, snapshot: SidebarDelegatedLayoutSnapshot) => void)
+    | undefined;
   onBeforeDelegatedNavigate?: (() => void) | undefined;
 };
 
@@ -1034,6 +1039,8 @@ const NO_INTENT_PREFETCH = {
   onPointerDown: undefined,
 } as const;
 const EMPTY_DELEGATED_CHILDREN: ReadonlyArray<EnvironmentThreadShell> = [];
+const EMPTY_ENVIRONMENT_ID_SET: ReadonlySet<EnvironmentId> = new Set();
+const EMPTY_SCOPED_KEY_SET: ReadonlySet<string> = new Set();
 
 export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
   const gt = useGT();
@@ -1386,7 +1393,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     title: thread.title,
     statusLabel: pendingSync ? gt`Pending` : (topStatus?.label ?? null),
     projectDisplayName: props.projectDisplayName,
-    isActive: props.isActive,
+    isActive: props.isActive && !props.activeChildVisibleInDelegatedTree,
   });
 
   // A spacer on the title's line takes the free space, so the title keeps its natural width.
@@ -1946,13 +1953,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         parentRef={threadRef}
         parentKey={threadKey}
         connectedChildren={props.connectedDelegatedChildren ?? EMPTY_DELEGATED_CHILDREN}
+        connectedEnvironmentIds={props.connectedEnvironmentIds ?? EMPTY_ENVIRONMENT_ID_SET}
+        excludedScopedKeys={props.excludedDelegatedScopedKeys ?? EMPTY_SCOPED_KEY_SET}
         activeThreadKey={props.activeDelegatedThreadKey ?? null}
         environmentLabelById={props.environmentLabelById}
         environmentMachineById={props.environmentMachineById}
         providerEntriesByEnvironment={props.providerEntriesByEnvironment}
         onOpenLocalThread={onThreadActivate}
         onBeforeNavigate={props.onBeforeDelegatedNavigate}
-        onChildCountChange={props.onDelegatedChildCountChange}
+        onDelegatedLayoutChange={props.onDelegatedLayoutChange}
       />
     ) : null;
 

@@ -326,13 +326,6 @@ export function createSidebarSortingStrategy(input: {
           : slimHeight;
       const moved =
         item.kind === "thread" && item.key === active.key && active.section !== item.section;
-      const movedChangesHeight =
-        moved &&
-        !(
-          input.expandedDelegatedKeys?.has(item.key) &&
-          isCardSection(active.section) &&
-          isCardSection(item.section)
-        );
       if (
         item.kind === "marker" &&
         (item.marker === "pinned-header" || item.marker === "pinned-divider")
@@ -341,13 +334,19 @@ export function createSidebarSortingStrategy(input: {
         return (rect?.height ?? 0) - 1;
       }
       // A group drag shows no drop hints, so its placeholders keep their empty height.
-      return item.kind === "marker" && item.marker.endsWith("placeholder")
-        ? active.kind === "group"
-          ? (rect?.height ?? 0)
-          : slimHeight
-        : movedChangesHeight
-          ? fallback
-          : (rect?.height ?? fallback);
+      if (item.kind === "marker" && item.marker.endsWith("placeholder")) {
+        return active.kind === "group" ? (rect?.height ?? 0) : slimHeight;
+      }
+      if (!moved) {
+        return rect?.height ?? fallback;
+      }
+      if (input.expandedDelegatedKeys?.has(item.key) && rect !== undefined) {
+        const sourceBaseline =
+          item.group === undefined && isCardSection(active.section) ? cardHeight : slimHeight;
+        const subtreeHeight = Math.max(0, rect.height - sourceBaseline);
+        return fallback + subtreeHeight;
+      }
+      return fallback;
     });
     const firstShelf = items.findIndex(isShelfHeader);
     const shelfRect = rects[firstShelf];

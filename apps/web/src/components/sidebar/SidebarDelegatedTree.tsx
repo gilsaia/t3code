@@ -20,6 +20,7 @@ import {
 
 import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { cn } from "~/lib/utils";
+import { useHiddenThreadKeys, useSubagentChildShellsComplete } from "~/state/entities";
 import { useLinkedThreadOpener } from "~/state/linkedThreadView";
 import { environmentThreadDetails } from "~/state/threads";
 import { textDirection } from "~/textDirection";
@@ -67,10 +68,18 @@ function resolveStatusLabel(gt: ReturnType<typeof useGT>, tone: DelegatedChildSt
   }
 }
 
+export interface SidebarDelegatedLayoutSnapshot {
+  readonly count: number;
+  readonly signature: string;
+  readonly authoritative: boolean;
+}
+
 export interface SidebarDelegatedTreeProps {
   readonly parentRef: ScopedThreadRef;
   readonly parentKey: string;
   readonly connectedChildren: ReadonlyArray<EnvironmentThreadShell>;
+  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly excludedScopedKeys: ReadonlySet<string>;
   readonly activeThreadKey: string | null;
   readonly environmentLabelById: ReadonlyMap<EnvironmentId, string>;
   readonly environmentMachineById: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
@@ -80,7 +89,9 @@ export interface SidebarDelegatedTreeProps {
   >;
   readonly onOpenLocalThread: (threadRef: ScopedThreadRef) => void;
   readonly onBeforeNavigate?: (() => void) | undefined;
-  readonly onChildCountChange?: ((parentKey: string, count: number) => void) | undefined;
+  readonly onDelegatedLayoutChange?:
+    | ((parentKey: string, snapshot: SidebarDelegatedLayoutSnapshot) => void)
+    | undefined;
 }
 
 function SidebarDelegatedChildItem(props: {
@@ -275,24 +286,41 @@ function SidebarDelegatedChildItem(props: {
  */
 export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
   const messages = useMessages();
-  const { parentRef, parentKey, onChildCountChange } = props;
+  const { parentRef, parentKey, onDelegatedLayoutChange } = props;
   const projection = useAtomValue(environmentThreadDetails.subagentsSourceAtom(parentRef));
   const detailStatus = useAtomValue(environmentThreadDetails.statusAtom(parentRef));
+  const childShellsComplete = useSubagentChildShellsComplete(parentRef);
+  const hiddenThreadKeys = useHiddenThreadKeys();
+  const excludedScopedKeys =
+    hiddenThreadKeys.size === 0
+      ? props.excludedScopedKeys
+      : props.excludedScopedKeys.size === 0
+        ? hiddenThreadKeys
+        : new Set([...props.excludedScopedKeys, ...hiddenThreadKeys]);
   const rows = deriveSidebarDelegatedChildren({
     parentRef,
     projection,
     connectedChildren: props.connectedChildren,
+    connectedEnvironmentIds: props.connectedEnvironmentIds,
+    excludedScopedKeys,
+    childShellsComplete,
     environmentLabelById: props.environmentLabelById,
     resolve: messages,
   });
+  const rowSignature = rows.map((row) => row.key).join("|");
+  const authoritative =
+    rows.length > 0 || projection !== null || detailStatus === "live" || detailStatus === "deleted";
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the parent sidebar list to refresh layout measurements and shift guard when async projection rows arrive
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the parent sidebar list to refresh layout measurements and shift guard when expanded delegated rows hydrate or change
   useLayoutEffect(() => {
-    onChildCountChange?.(parentKey, rows.length);
-  }, [onChildCountChange, parentKey, rows.length]);
+    onDelegatedLayoutChange?.(parentKey, {
+      count: rows.length,
+      signature: rowSignature,
+      authoritative,
+    });
+  }, [authoritative, onDelegatedLayoutChange, parentKey, rowSignature, rows.length]);
 
-  const loading =
-    rows.length === 0 && (detailStatus === "empty" || detailStatus === "synchronizing");
+  const loading = !authoritative && rows.length === 0;
 
   return (
     <div

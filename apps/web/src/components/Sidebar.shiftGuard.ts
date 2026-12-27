@@ -20,12 +20,40 @@ function editsText(event: KeyboardEvent) {
   return editable && event.key !== "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey;
 }
 
+function offsetTopRelativeToList(node: HTMLElement, list: HTMLElement): number {
+  let top = 0;
+  let current: HTMLElement | null = node;
+  while (current !== null && current !== list) {
+    top += current.offsetTop;
+    const parent: Element | null = current.offsetParent;
+    if (!(parent instanceof HTMLElement) || !list.contains(parent)) break;
+    current = parent;
+  }
+  return list.offsetTop + top;
+}
+
+function rowThresholdHeight(row: HTMLElement): number {
+  if (!row.hasAttribute("data-delegated-expanded")) return row.offsetHeight;
+  // An expanded parent <li> includes its delegated subtree; sample the primary row surface so
+  // single-row shifts above it still clear the half-row threshold.
+  const surface = row.querySelector<HTMLElement>("[data-sidebar-row]");
+  return surface !== null && surface.offsetHeight > 0 ? surface.offsetHeight : row.offsetHeight;
+}
+
 function readTops(list: HTMLElement) {
-  const tops = new Map<HTMLElement, number>();
+  const tops = new Map<HTMLElement, { top: number; height: number }>();
   // Include list.offsetTop so hiding the empty state above the list keeps bottom-aligned rows invariant.
   const listTop = list.offsetTop;
   for (const child of list.children) {
-    if (child instanceof HTMLElement) tops.set(child, listTop + child.offsetTop);
+    if (!(child instanceof HTMLElement)) continue;
+    tops.set(child, { top: listTop + child.offsetTop, height: rowThresholdHeight(child) });
+    if (!child.hasAttribute("data-delegated-expanded")) continue;
+    for (const delegated of child.querySelectorAll<HTMLElement>("[data-delegated-child-key]")) {
+      tops.set(delegated, {
+        top: offsetTopRelativeToList(delegated, list),
+        height: delegated.offsetHeight,
+      });
+    }
   }
   return tops;
 }
@@ -52,6 +80,11 @@ export function createSidebarShiftGuard(list: HTMLElement) {
     while (node !== null && node.parentNode !== list) node = node.parentNode;
     return node instanceof Element ? node : null;
   };
+  const delegatedChildOf = (target: EventTarget | null) => {
+    const child =
+      target instanceof Element ? target.closest<HTMLElement>("[data-delegated-child-key]") : null;
+    return child !== null && list.contains(child) ? child : null;
+  };
   const swallow = (event: Event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -62,7 +95,13 @@ export function createSidebarShiftGuard(list: HTMLElement) {
     if (releasedDrop === event.pointerId) releasedDrop = null;
     const now = performance.now();
     const row = rowOf(event.target);
-    const moved = row === null ? undefined : movedAt.get(row);
+    const delegatedChild = delegatedChildOf(event.target);
+    const rowMoved = row === null ? undefined : movedAt.get(row);
+    const childMoved = delegatedChild === null ? undefined : movedAt.get(delegatedChild);
+    const moved =
+      rowMoved !== undefined && childMoved !== undefined
+        ? Math.max(rowMoved, childMoved)
+        : (childMoved ?? rowMoved);
     if (moved !== undefined && now - moved < MOVED_ROW_PRESS_DELAY_MS) {
       heldDrops.add(event.pointerId);
       pressDropped = true;
@@ -114,12 +153,12 @@ export function createSidebarShiftGuard(list: HTMLElement) {
       const now = performance.now();
       // A list filling from empty slid nothing under the pointer.
       const ownMove = tops.size === 0 || now - lastInputAt < OWN_INPUT_WINDOW_MS;
-      for (const [row, top] of next) {
-        const previous = tops.get(row);
+      for (const [row, { top, height }] of next) {
+        const previous = tops.get(row)?.top;
         if (previous === top) continue;
         // A nudge of under half a row, such as a header settling, still leaves the row the pointer
         // aimed at under it.
-        if (previous !== undefined && Math.abs(top - previous) * 2 < row.offsetHeight) continue;
+        if (previous !== undefined && Math.abs(top - previous) * 2 < height) continue;
         // The latest move decides: one the user caused clears an earlier mark.
         if (ownMove) movedAt.delete(row);
         else movedAt.set(row, now);

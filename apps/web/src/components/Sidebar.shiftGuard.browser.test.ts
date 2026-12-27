@@ -84,4 +84,72 @@ describe("sidebar shift guard", () => {
     await userEvent.click(list.button("B"));
     expect(list.pressed).toEqual(["A", "B"]);
   });
+
+  it("uses parent surface height for expanded rows and protects shifted delegated child rows", async () => {
+    await using screen = await render(null);
+    using clock = manualClock();
+
+    const list = document.createElement("ul");
+    list.style.cssText =
+      "position: relative; margin: 0; padding: 0; width: 240px; list-style: none";
+    const pressed: string[] = [];
+
+    const above = document.createElement("li");
+    above.style.height = "40px";
+    list.append(above);
+
+    const expanded = document.createElement("li");
+    expanded.setAttribute("data-delegated-expanded", "");
+    const surface = document.createElement("div");
+    surface.setAttribute("data-sidebar-row", "parent");
+    surface.style.height = "40px";
+    const parentBtn = document.createElement("button");
+    parentBtn.textContent = "Parent";
+    parentBtn.addEventListener("click", () => pressed.push("Parent"));
+    surface.append(parentBtn);
+    expanded.append(surface);
+
+    const tree = document.createElement("div");
+    const addChild = (name: string) => {
+      const btn = document.createElement("button");
+      btn.setAttribute("data-delegated-child-key", name);
+      btn.style.cssText = "display: block; height: 40px; width: 100%";
+      btn.textContent = name;
+      btn.addEventListener("click", () => pressed.push(name));
+      tree.append(btn);
+      return btn;
+    };
+    const childA = addChild("ChildA");
+    const childB = addChild("ChildB");
+    const childC = addChild("ChildC");
+    const childD = addChild("ChildD");
+    expanded.append(tree);
+    list.append(expanded);
+    screen.container.append(list);
+
+    const guard = createSidebarShiftGuard(list);
+    using _guard = { [Symbol.dispose]: () => guard.dispose() };
+
+    // Total expanded <li> height is 200px, but parent surface is 40px; removing `above` (40px shift)
+    // would be skipped if the guard used 200px/2 = 100px, yet must drop clicks on Parent.
+    above.remove();
+    guard.update();
+    await userEvent.click(parentBtn);
+    expect(pressed).toEqual([]);
+
+    clock.advance(500);
+
+    // Removing ChildA shifts ChildB up by 40px inside the same <li> without moving the parent <li>.
+    childA.remove();
+    guard.update();
+    await userEvent.click(childB);
+    expect(pressed).toEqual([]);
+
+    // Non-shifted sibling still works once the window passes.
+    clock.advance(500);
+    await userEvent.click(childB);
+    await userEvent.click(childC);
+    await userEvent.click(childD);
+    expect(pressed).toEqual(["ChildB", "ChildC", "ChildD"]);
+  });
 });

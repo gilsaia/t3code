@@ -1232,6 +1232,7 @@ export interface SidebarDelegatedChildRow {
   readonly startedAt: string | null;
   readonly completedAt: string | null;
   readonly updatedAt: string | null;
+  /** Stable launch/creation timestamp used for ordering so status updates never reorder rows. */
   readonly sortTimeMs: number;
   readonly remoteChild: {
     readonly environmentId: EnvironmentId;
@@ -1420,6 +1421,20 @@ export function indexConnectedDelegatedChildren(
   return byParent;
 }
 
+export function collectArchivedDelegatedChildKeys(
+  threads: ReadonlyArray<EnvironmentThreadShell>,
+): ReadonlySet<string> {
+  const archived = new Set<string>();
+  for (const thread of threads) {
+    if (thread.archivedAt === null && thread.deletedAt === null) continue;
+    if (thread.lineage.sideChat === true) continue;
+    if (thread.delegatedFrom != null || thread.lineage.relationshipToParent === "subagent") {
+      archived.add(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)));
+    }
+  }
+  return archived;
+}
+
 export function hasActiveDelegatedChildren(
   thread: Pick<
     EnvironmentThreadShell,
@@ -1461,6 +1476,68 @@ function parseIsoEpochMs(iso: string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function collectScopedSubagentKeys(
+  parentEnvironmentId: EnvironmentId,
+  subagent: Subagent,
+  target: Set<string>,
+): void {
+  if (subagent.childThreadId !== null) {
+    target.add(scopedThreadKey(scopeThreadRef(parentEnvironmentId, subagent.childThreadId)));
+  }
+  if (subagent.remoteChild !== undefined) {
+    target.add(
+      scopedThreadKey(
+        scopeThreadRef(subagent.remoteChild.environmentId, subagent.remoteChild.threadId),
+      ),
+    );
+  }
+  for (const agent of subagent.workflow?.agents ?? []) {
+    if (agent.childThreadId != null) {
+      target.add(
+        scopedThreadKey(scopeThreadRef(parentEnvironmentId, agent.childThreadId as ThreadId)),
+      );
+    }
+  }
+}
+
+function partitionDelegatedProjectionSubagents(
+  parentEnvironmentId: EnvironmentId,
+  projection: Pick<Projection, "runs" | "subagents"> | null | undefined,
+) {
+  if (projection == null) {
+    return { eligible: [] as Subagent[], rolledBackOnlyScopedKeys: new Set<string>() };
+  }
+  const rolledBackRunIds = new Set(
+    projection.runs.filter((run) => run.status === "rolled_back").map((run) => run.id),
+  );
+  const eligible: Subagent[] = [];
+  const kept = new Set<string>();
+  const rolledBackOnly = new Set<string>();
+  for (const subagent of projection.subagents) {
+    if (subagent.runId !== null && rolledBackRunIds.has(subagent.runId)) {
+      collectScopedSubagentKeys(parentEnvironmentId, subagent, rolledBackOnly);
+      continue;
+    }
+    eligible.push(subagent);
+    collectScopedSubagentKeys(parentEnvironmentId, subagent, kept);
+  }
+  for (const key of kept) rolledBackOnly.delete(key);
+  return { eligible, rolledBackOnlyScopedKeys: rolledBackOnly };
+}
+
+function isConnectedShellFresh(
+  shell: EnvironmentThreadShell,
+  connectedEnvironmentIds: ReadonlySet<EnvironmentId> | undefined,
+): boolean {
+  if (shell.connectionPhase !== undefined && shell.connectionPhase !== "connected") {
+    return false;
+  }
+  if (connectedEnvironmentIds !== undefined && !connectedEnvironmentIds.has(shell.environmentId)) {
+    return false;
+  }
+  return true;
+}
+
 function isPreferredDelegatedProjectionRecord(candidate: Subagent, current: Subagent): boolean {
   const currentRank = remoteSubagentRank(
     normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(current)),
@@ -1482,19 +1559,58 @@ export function deriveSidebarDelegatedChildren(input: {
   readonly parentRef: ScopedThreadRef;
   readonly projection: Pick<Projection, "runs" | "subagents"> | null | undefined;
   readonly connectedChildren: ReadonlyArray<EnvironmentThreadShell>;
+  readonly connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
+  readonly excludedScopedKeys?: ReadonlySet<string> | undefined;
+  /** True once a settled local family read backs local shells, proving missing settled local children are gone. */
+  readonly childShellsComplete?: boolean | undefined;
   readonly environmentLabelById?: ReadonlyMap<EnvironmentId, string> | undefined;
   readonly resolve?: M | undefined;
 }): ReadonlyArray<SidebarDelegatedChildRow> {
   const resolve = input.resolve ?? mSource;
-  const { eligible, rolledBackOnlyChildThreadIds } = partitionProjectionSubagents(input.projection);
+  const { eligible, rolledBackOnlyScopedKeys } = partitionDelegatedProjectionSubagents(
+    input.parentRef.environmentId,
+    input.projection,
+  );
+
+  const excludedKeys = new Set<string>(input.excludedScopedKeys ?? []);
+  const shellByScopedKey = new Map<string, EnvironmentThreadShell>();
+  const presentLocalShellIds = new Set<ThreadId>();
+  for (const shell of input.connectedChildren) {
+    if (shell.lineage.sideChat === true) continue;
+    const key = scopedThreadKey(scopeThreadRef(shell.environmentId, shell.id));
+    if (shell.archivedAt !== null || shell.deletedAt !== null) {
+      excludedKeys.add(key);
+      continue;
+    }
+    if (rolledBackOnlyScopedKeys.has(key) || excludedKeys.has(key)) {
+      continue;
+    }
+    if (!shellByScopedKey.has(key)) {
+      shellByScopedKey.set(key, shell);
+      if (shell.environmentId === input.parentRef.environmentId) {
+        presentLocalShellIds.add(shell.id);
+      }
+    }
+  }
 
   const projectedByScopedKey = new Map<string, Subagent>();
+  const earliestProjectedMsByScopedKey = new Map<string, number>();
   const threadlessProjected: Subagent[] = [];
+  const recordEarliest = (key: string, subagent: Subagent) => {
+    const ms = dateTimeMillis(subagent.startedAt ?? subagent.updatedAt);
+    if (ms <= 0) return;
+    const existing = earliestProjectedMsByScopedKey.get(key);
+    if (existing === undefined || ms < existing) {
+      earliestProjectedMsByScopedKey.set(key, ms);
+    }
+  };
   for (const subagent of eligible) {
     if (subagent.childThreadId !== null) {
       const key = scopedThreadKey(
         scopeThreadRef(input.parentRef.environmentId, subagent.childThreadId),
       );
+      if (excludedKeys.has(key)) continue;
+      recordEarliest(key, subagent);
       const existing = projectedByScopedKey.get(key);
       if (existing === undefined || isPreferredDelegatedProjectionRecord(subagent, existing)) {
         projectedByScopedKey.set(key, subagent);
@@ -1505,6 +1621,8 @@ export function deriveSidebarDelegatedChildren(input: {
       const key = scopedThreadKey(
         scopeThreadRef(subagent.remoteChild.environmentId, subagent.remoteChild.threadId),
       );
+      if (excludedKeys.has(key)) continue;
+      recordEarliest(key, subagent);
       const existing = projectedByScopedKey.get(key);
       if (existing === undefined || isPreferredDelegatedProjectionRecord(subagent, existing)) {
         projectedByScopedKey.set(key, subagent);
@@ -1514,20 +1632,19 @@ export function deriveSidebarDelegatedChildren(input: {
     threadlessProjected.push(subagent);
   }
 
-  const shellByScopedKey = new Map<string, EnvironmentThreadShell>();
-  for (const shell of input.connectedChildren) {
-    if (shell.archivedAt !== null || shell.deletedAt !== null || shell.lineage.sideChat === true) {
-      continue;
+  if (input.childShellsComplete === true) {
+    for (const [key, subagent] of projectedByScopedKey) {
+      if (
+        subagent.childThreadId !== null &&
+        subagent.remoteChild === undefined &&
+        !presentLocalShellIds.has(subagent.childThreadId) &&
+        !isOrchestrationV2WorkActive(
+          normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(subagent)),
+        )
+      ) {
+        projectedByScopedKey.delete(key);
+      }
     }
-    // Rolled-back child ids from the parent projection are unqualified and apply only locally.
-    if (
-      shell.environmentId === input.parentRef.environmentId &&
-      rolledBackOnlyChildThreadIds.has(shell.id)
-    ) {
-      continue;
-    }
-    const key = scopedThreadKey(scopeThreadRef(shell.environmentId, shell.id));
-    if (!shellByScopedKey.has(key)) shellByScopedKey.set(key, shell);
   }
 
   const rows: SidebarDelegatedChildRow[] = [];
@@ -1553,20 +1670,35 @@ export function deriveSidebarDelegatedChildren(input: {
     let completedAt: string | null;
     let updatedAt: string | null;
     let preferShell = false;
+    let shellMatchesProjectedRun = false;
 
     if (projected === null && shell !== null) {
       preferShell = true;
       status = connectedDelegatedChildStatus(shell);
       const active = isOrchestrationV2WorkActive(status);
-      startedAt = active
-        ? (shell.runtime?.activityStartedAt ?? shell.latestRun?.startedAt ?? shell.createdAt)
-        : (shell.latestRun?.startedAt ?? shell.createdAt);
+      if (status === "pending") {
+        startedAt = null;
+      } else if (active) {
+        startedAt =
+          shell.runtime?.activityStartedAt ??
+          (shell.source.activeRunId !== null &&
+          shell.source.activeRunId === shell.source.latestRunId
+            ? (shell.latestRun?.startedAt ?? null)
+            : null);
+      } else {
+        startedAt = shell.latestRun?.startedAt ?? shell.createdAt;
+      }
       completedAt = active ? null : (shell.latestRun?.completedAt ?? null);
       updatedAt = shell.updatedAt;
     } else if (projected !== null && shell === null) {
       status = normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(projected));
       const active = isOrchestrationV2WorkActive(status);
-      startedAt = projected.startedAt === null ? null : DateTime.formatIso(projected.startedAt);
+      startedAt =
+        status === "pending"
+          ? null
+          : projected.startedAt === null
+            ? null
+            : DateTime.formatIso(projected.startedAt);
       completedAt = active
         ? null
         : projected.completedAt === null
@@ -1576,6 +1708,7 @@ export function deriveSidebarDelegatedChildren(input: {
     } else {
       const subagent = projected!;
       const connected = shell!;
+      const shellFresh = isConnectedShellFresh(connected, input.connectedEnvironmentIds);
       const projectedStatus = normalizeSubagentStatus(
         orchestrationV2SubagentDisplayStatus(subagent),
       );
@@ -1585,41 +1718,88 @@ export function deriveSidebarDelegatedChildren(input: {
       );
       const shellStatus = connectedDelegatedChildStatus(connected);
       const shellActive = isOrchestrationV2WorkActive(shellStatus);
+      const shellActiveMs = Math.max(
+        dateTimeMillis(connected.source.activityRunStartedAt),
+        dateTimeMillis(connected.source.latestRunRequestedAt),
+        dateTimeMillis(connected.source.latestRunStartedAt),
+      );
       const shellLatestRunMs = Math.max(
         dateTimeMillis(connected.source.latestRunRequestedAt),
         dateTimeMillis(connected.source.latestRunStartedAt),
       );
+      const remoteRunId = subagent.remoteChild?.runId;
+      const shellActiveMatchesProjectedRun =
+        remoteRunId !== undefined && connected.source.activeRunId === remoteRunId;
+      const shellLatestMatchesProjectedRun =
+        remoteRunId !== undefined && connected.source.latestRunId === remoteRunId;
       const shellSettledSameRemoteRun =
-        subagent.remoteChild?.runId !== undefined &&
-        connected.source.latestRunId === subagent.remoteChild.runId &&
+        shellFresh &&
+        shellLatestMatchesProjectedRun &&
         connected.source.latestRunCompletedAt != null;
       const shellHasNewerSettledRun =
+        shellFresh &&
         shellLatestRunMs > 0 &&
         shellLatestRunMs > projectedRefMs &&
         (!projectedActive || connected.source.latestRunCompletedAt != null);
+      // Only let a live connected shell override projection state when it is fresh and does not
+      // represent an older or already-settled run from before the parent projection's result.
+      const shellActiveCanOverride =
+        shellFresh &&
+        shellActive &&
+        (projectedActive
+          ? !(
+              remoteRunId !== undefined &&
+              connected.source.activeRunId != null &&
+              connected.source.activeRunId !== remoteRunId &&
+              shellActiveMs > 0 &&
+              shellActiveMs < dateTimeMillis(subagent.startedAt)
+            )
+          : !shellActiveMatchesProjectedRun &&
+            (shellActiveMs === 0 || shellActiveMs > projectedRefMs));
 
-      if (shellActive) {
+      if (shellActiveCanOverride) {
         preferShell = true;
+        shellMatchesProjectedRun =
+          shellActiveMatchesProjectedRun || (remoteRunId === undefined && projectedActive);
         status = shellStatus;
-        startedAt =
-          connected.runtime?.activityStartedAt ??
-          connected.latestRun?.startedAt ??
-          (subagent.startedAt === null ? null : DateTime.formatIso(subagent.startedAt));
+        if (shellStatus === "pending") {
+          startedAt = null;
+        } else {
+          startedAt =
+            connected.runtime?.activityStartedAt ??
+            (connected.source.activeRunId !== null &&
+            connected.source.activeRunId === connected.source.latestRunId
+              ? (connected.latestRun?.startedAt ?? null)
+              : null) ??
+            (shellMatchesProjectedRun && subagent.startedAt !== null
+              ? DateTime.formatIso(subagent.startedAt)
+              : null);
+        }
         completedAt = null;
         updatedAt = connected.updatedAt;
       } else if (shellSettledSameRemoteRun || shellHasNewerSettledRun) {
         preferShell = true;
+        shellMatchesProjectedRun = shellSettledSameRemoteRun;
         status = shellStatus;
         startedAt =
           connected.latestRun?.startedAt ??
-          (subagent.startedAt === null ? null : DateTime.formatIso(subagent.startedAt));
+          (shellSettledSameRemoteRun && subagent.startedAt !== null
+            ? DateTime.formatIso(subagent.startedAt)
+            : null);
         completedAt =
           connected.latestRun?.completedAt ??
-          (subagent.completedAt === null ? null : DateTime.formatIso(subagent.completedAt));
+          (shellSettledSameRemoteRun && subagent.completedAt !== null
+            ? DateTime.formatIso(subagent.completedAt)
+            : null);
         updatedAt = connected.updatedAt;
       } else {
         status = projectedStatus;
-        startedAt = subagent.startedAt === null ? null : DateTime.formatIso(subagent.startedAt);
+        startedAt =
+          projectedStatus === "pending"
+            ? null
+            : subagent.startedAt === null
+              ? null
+              : DateTime.formatIso(subagent.startedAt);
         completedAt = projectedActive
           ? null
           : subagent.completedAt === null
@@ -1630,7 +1810,9 @@ export function deriveSidebarDelegatedChildren(input: {
     }
 
     const active = isOrchestrationV2WorkActive(status);
-    const providerInstanceId = preferShell
+    const shellRepresentsNewerRun =
+      projected === null || (preferShell && !shellMatchesProjectedRun);
+    const providerInstanceId = shellRepresentsNewerRun
       ? (shell?.runtime?.providerInstanceId ??
         shell?.modelSelection.instanceId ??
         shell?.providerInstanceId ??
@@ -1643,7 +1825,7 @@ export function deriveSidebarDelegatedChildren(input: {
         shell?.modelSelection.instanceId ??
         shell?.providerInstanceId ??
         null);
-    const modelSlug = preferShell
+    const modelSlug = shellRepresentsNewerRun
       ? (nonEmptyTrimmed(shell?.modelSelection.model) ??
         nonEmptyTrimmed(projected?.executedModel) ??
         nonEmptyTrimmed(projected?.modelSelection?.model) ??
@@ -1660,11 +1842,14 @@ export function deriveSidebarDelegatedChildren(input: {
       (projected && projected.prompt.trim().length > 0 ? promptTitle(projected.prompt) : null) ??
       resolve(msg("Subagent"));
 
-    const sortTimeMs = Math.max(
-      parseIsoEpochMs(startedAt),
-      parseIsoEpochMs(completedAt),
-      parseIsoEpochMs(updatedAt),
-    );
+    const shellCreatedMs = shell === null ? 0 : parseIsoEpochMs(shell.createdAt);
+    const projectedFirstMs =
+      earliestProjectedMsByScopedKey.get(key) ??
+      (projected === null ? 0 : dateTimeMillis(projected.startedAt ?? projected.updatedAt));
+    const sortTimeMs =
+      shellCreatedMs > 0 && projectedFirstMs > 0
+        ? Math.min(shellCreatedMs, projectedFirstMs)
+        : shellCreatedMs || projectedFirstMs;
 
     return {
       key,
@@ -1705,8 +1890,7 @@ export function deriveSidebarDelegatedChildren(input: {
   }
 
   return copySorted(rows, (left, right) => {
-    if (left.active !== right.active) return left.active ? -1 : 1;
-    if (left.sortTimeMs !== right.sortTimeMs) return right.sortTimeMs - left.sortTimeMs;
+    if (left.sortTimeMs !== right.sortTimeMs) return left.sortTimeMs - right.sortTimeMs;
     return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
   });
 }

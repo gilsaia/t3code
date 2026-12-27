@@ -11,6 +11,7 @@ import { scopedThreadKey, scopeThreadRef } from "../environment/scoped.ts";
 import { presentThreadShell, type EnvironmentThreadShell } from "./models.ts";
 import {
   canExpandDelegatedTree,
+  collectArchivedDelegatedChildKeys,
   deriveSidebarDelegatedChildren,
   deriveThreadSubagentsOverview,
   deriveThreadTurnSubagents,
@@ -729,7 +730,16 @@ describe("sidebar cross-machine delegated tree helpers", () => {
     });
 
     expect(rows).toHaveLength(2);
+    // Stable chronological launch order: `local-native` started at 00:00:00 before `remote-1` at 00:01:00.
     expect(rows[0]).toMatchObject({
+      key: "subagent:local-native",
+      isRemote: false,
+      threadId: null,
+      status: "completed",
+      statusTone: "done",
+      active: false,
+    });
+    expect(rows[1]).toMatchObject({
       key: scopedThreadKey(scopeThreadRef(linuxEnv, remoteId)),
       environmentId: linuxEnv,
       threadId: remoteId,
@@ -746,14 +756,6 @@ describe("sidebar cross-machine delegated tree helpers", () => {
         threadId: remoteId,
         label: "Linux-Dev (.15)",
       },
-    });
-    expect(rows[1]).toMatchObject({
-      key: "subagent:local-native",
-      isRemote: false,
-      threadId: null,
-      status: "completed",
-      statusTone: "done",
-      active: false,
     });
   });
 
@@ -847,6 +849,7 @@ describe("sidebar cross-machine delegated tree helpers", () => {
 
     // Local rolled-back shell with `sharedId` is excluded, while remote shell with the same
     // `sharedId` is preserved and merged once with both follow-up delegation records.
+    // Both shells share createdAt=00:00:00; tie-break orders by scoped key (`env-linux` < `env-mac`).
     expect(rows.map((row) => row.key)).toEqual([
       scopedThreadKey(scopeThreadRef(linuxEnv, sharedId)),
       scopedThreadKey(scopeThreadRef(macEnv, ThreadId.make("local-live"))),
@@ -1020,5 +1023,317 @@ describe("sidebar cross-machine delegated tree helpers", () => {
         [],
       ),
     ).toBe(true);
+  });
+
+  it("does not let offline or stale running shells override a newer failed or completed projection", () => {
+    const offlineId = ThreadId.make("remote-offline");
+    const laggingId = ThreadId.make("remote-lagging");
+    const offlineShell: EnvironmentThreadShell = {
+      ...makePresentedShell(linuxEnv, {
+        id: offlineId,
+        status: "running",
+        activityRunStatus: "running",
+        activeRunId: RunId.make("remote-run-1"),
+        activityRunStartedAt: at("2026-06-20T00:01:00.000Z"),
+        latestRunId: RunId.make("remote-run-1"),
+        latestRunRequestedAt: at("2026-06-20T00:01:00.000Z"),
+        latestRunStartedAt: at("2026-06-20T00:01:00.000Z"),
+        latestRunCompletedAt: null,
+        updatedAt: at("2026-06-20T00:01:30.000Z"),
+        delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+      }),
+      connectionPhase: "offline",
+    };
+    const laggingConnectedShell: EnvironmentThreadShell = {
+      ...makePresentedShell(linuxEnv, {
+        id: laggingId,
+        status: "running",
+        activityRunStatus: "running",
+        activeRunId: RunId.make("remote-run-2"),
+        activityRunStartedAt: at("2026-06-20T00:01:00.000Z"),
+        latestRunId: RunId.make("remote-run-2"),
+        latestRunRequestedAt: at("2026-06-20T00:01:00.000Z"),
+        latestRunStartedAt: at("2026-06-20T00:01:00.000Z"),
+        latestRunCompletedAt: null,
+        updatedAt: at("2026-06-20T00:01:30.000Z"),
+        delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+      }),
+      connectionPhase: "connected",
+    };
+
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [finishedRun],
+        subagents: [
+          subagent({
+            id: "off-1",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: offlineId,
+              label: "Linux-Dev (.15)",
+              runId: RunId.make("remote-run-1"),
+            },
+            status: "failed",
+            startedAt: at("2026-06-20T00:01:00.000Z"),
+            completedAt: at("2026-06-20T00:02:00.000Z"),
+            updatedAt: at("2026-06-20T00:02:00.000Z"),
+          }),
+          subagent({
+            id: "lag-1",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: laggingId,
+              label: "Linux-Dev (.15)",
+              runId: RunId.make("remote-run-2"),
+            },
+            status: "completed",
+            startedAt: at("2026-06-20T00:01:00.000Z"),
+            completedAt: at("2026-06-20T00:02:30.000Z"),
+            updatedAt: at("2026-06-20T00:02:30.000Z"),
+          }),
+        ],
+      },
+      connectedChildren: [offlineShell, laggingConnectedShell],
+      connectedEnvironmentIds: new Set([macEnv, linuxEnv]),
+      environmentLabelById: envLabels,
+    });
+
+    const byId = new Map(rows.map((row) => [row.threadId, row]));
+    expect(byId.get(offlineId)).toMatchObject({
+      status: "failed",
+      statusTone: "failed",
+      active: false,
+    });
+    expect(byId.get(laggingId)).toMatchObject({
+      status: "completed",
+      statusTone: "done",
+      active: false,
+    });
+  });
+
+  it("excludes archived shells, remote rolled-back delegations, and missing settled local children when family read is complete", () => {
+    const archivedRemoteId = ThreadId.make("archived-remote");
+    const rolledBackRemoteId = ThreadId.make("rolled-back-remote");
+    const goneLocalId = ThreadId.make("gone-local");
+    const liveLocalId = ThreadId.make("live-local");
+    const caseARemoteId = ThreadId.make("case-a-remote");
+
+    const archivedRemoteShell = makePresentedShell(linuxEnv, {
+      id: archivedRemoteId,
+      archivedAt: at("2026-06-20T00:10:00.000Z"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const rolledBackRemoteShell = makePresentedShell(linuxEnv, {
+      id: rolledBackRemoteId,
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+
+    const excluded = collectArchivedDelegatedChildKeys([
+      archivedRemoteShell,
+      rolledBackRemoteShell,
+    ]);
+    expect(excluded.has(scopedThreadKey(scopeThreadRef(linuxEnv, archivedRemoteId)))).toBe(true);
+
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [run("run-rb", "rolled_back"), activeRun],
+        subagents: [
+          subagent({
+            id: "archived-remote-rec",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: archivedRemoteId,
+              label: "Linux-Dev (.15)",
+            },
+            status: "completed",
+          }),
+          subagent({
+            id: "rb-remote-rec",
+            runId: RunId.make("run-rb"),
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: rolledBackRemoteId,
+              label: "Linux-Dev (.15)",
+            },
+            status: "completed",
+          }),
+          subagent({
+            id: "gone-local-rec",
+            childThreadId: goneLocalId,
+            status: "completed",
+          }),
+          subagent({
+            id: "live-local-rec",
+            childThreadId: liveLocalId,
+            status: "running",
+          }),
+          subagent({
+            id: "case-a-remote-rec",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: caseARemoteId,
+              label: "Linux-Dev (.15)",
+            },
+            status: "completed",
+          }),
+        ],
+      },
+      connectedChildren: [rolledBackRemoteShell],
+      excludedScopedKeys: excluded,
+      childShellsComplete: true,
+      environmentLabelById: envLabels,
+    });
+
+    expect(rows.map((row) => row.threadId)).toEqual([caseARemoteId, liveLocalId]);
+  });
+
+  it("keeps stable chronological order across status transitions without jumping rows", () => {
+    const firstId = ThreadId.make("agent-first");
+    const secondId = ThreadId.make("agent-second");
+    const makeProjection = (firstStatus: "running" | "completed") => ({
+      runs: [activeRun],
+      subagents: [
+        subagent({
+          id: "a1",
+          driver: ProviderDriverKind.make("remote"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          childThreadId: null,
+          remoteChild: { environmentId: linuxEnv, threadId: firstId, label: "Linux-Dev (.15)" },
+          status: firstStatus,
+          startedAt: at("2026-06-20T00:01:00.000Z"),
+          completedAt: firstStatus === "completed" ? at("2026-06-20T00:03:00.000Z") : null,
+          updatedAt: at("2026-06-20T00:03:00.000Z"),
+        }),
+        subagent({
+          id: "a2",
+          driver: ProviderDriverKind.make("remote"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          childThreadId: null,
+          remoteChild: { environmentId: linuxEnv, threadId: secondId, label: "Linux-Dev (.15)" },
+          status: "running",
+          startedAt: at("2026-06-20T00:02:00.000Z"),
+          updatedAt: at("2026-06-20T00:02:30.000Z"),
+        }),
+      ],
+    });
+
+    const whileBothRunning = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: makeProjection("running"),
+      connectedChildren: [],
+    });
+    const afterFirstCompletes = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: makeProjection("completed"),
+      connectedChildren: [],
+    });
+
+    expect(whileBothRunning.map((row) => row.threadId)).toEqual([firstId, secondId]);
+    expect(afterFirstCompletes.map((row) => row.threadId)).toEqual([firstId, secondId]);
+  });
+
+  it("does not borrow earlier run start time for a queued follow-up and preserves executedModel on matching settled runs", () => {
+    const queuedId = ThreadId.make("remote-queued");
+    const completedId = ThreadId.make("remote-executed-model");
+    const completedRunId = RunId.make("remote-run-9");
+
+    const queuedShell = makePresentedShell(linuxEnv, {
+      id: queuedId,
+      status: "queued",
+      activeRunId: RunId.make("remote-run-2"),
+      activityRunStatus: null,
+      activityRunStartedAt: null,
+      latestRunId: RunId.make("remote-run-1"),
+      latestRunRequestedAt: at("2026-06-20T00:01:00.000Z"),
+      latestRunStartedAt: at("2026-06-20T00:01:05.000Z"),
+      latestRunCompletedAt: at("2026-06-20T00:02:00.000Z"),
+      updatedAt: at("2026-06-20T00:05:00.000Z"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const completedShell = makePresentedShell(linuxEnv, {
+      id: completedId,
+      status: "idle",
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5.4-mini",
+      },
+      latestRunId: completedRunId,
+      latestRunRequestedAt: at("2026-06-20T00:04:00.000Z"),
+      latestRunStartedAt: at("2026-06-20T00:04:01.000Z"),
+      latestRunCompletedAt: at("2026-06-20T00:04:30.000Z"),
+      updatedAt: at("2026-06-20T00:04:30.000Z"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [activeRun],
+        subagents: [
+          subagent({
+            id: "queued-followup",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: queuedId,
+              label: "Linux-Dev (.15)",
+              runId: RunId.make("remote-run-2"),
+            },
+            status: "pending",
+            startedAt: null,
+            updatedAt: at("2026-06-20T00:05:00.000Z"),
+          }),
+          subagent({
+            id: "settled-matching-run",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: completedId,
+              label: "Linux-Dev (.15)",
+              runId: completedRunId,
+            },
+            executedModel: "gpt-5.4-codex",
+            status: "running",
+            startedAt: at("2026-06-20T00:04:01.000Z"),
+            updatedAt: at("2026-06-20T00:04:10.000Z"),
+          }),
+        ],
+      },
+      connectedChildren: [queuedShell, completedShell],
+      connectedEnvironmentIds: new Set([macEnv, linuxEnv]),
+      environmentLabelById: envLabels,
+    });
+
+    const byId = new Map(rows.map((row) => [row.threadId, row]));
+    expect(byId.get(queuedId)).toMatchObject({
+      status: "pending",
+      startedAt: null,
+    });
+    expect(byId.get(completedId)).toMatchObject({
+      status: "completed",
+      modelSlug: "gpt-5.4-codex",
+      completedAt: "2026-06-20T00:04:30.000Z",
+    });
   });
 });
