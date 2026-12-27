@@ -4,6 +4,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 import {
   deriveSidebarDelegatedChildren,
   formatDelegatedProviderModelLabel,
+  normalizeExcludedDelegatedKeys,
   type DelegatedChildStatusTone,
   type SidebarDelegatedChildRow,
 } from "@t3tools/client-runtime/state/thread-subagents";
@@ -22,6 +23,7 @@ import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { cn } from "~/lib/utils";
 import { useHiddenThreadKeys, useSubagentChildShellsComplete } from "~/state/entities";
 import { useLinkedThreadOpener } from "~/state/linkedThreadView";
+import { delegatedEnvironmentShellAuthorityAtom } from "~/state/shell";
 import { environmentThreadDetails } from "~/state/threads";
 import { textDirection } from "~/textDirection";
 
@@ -70,7 +72,10 @@ function resolveStatusLabel(gt: ReturnType<typeof useGT>, tone: DelegatedChildSt
 
 export interface SidebarDelegatedLayoutSnapshot {
   readonly count: number;
+  readonly activeCount: number;
   readonly signature: string;
+  readonly rawConnectedSignature: string;
+  readonly loading: boolean;
   readonly authoritative: boolean;
 }
 
@@ -90,7 +95,7 @@ export interface SidebarDelegatedTreeProps {
   readonly onOpenLocalThread: (threadRef: ScopedThreadRef) => void;
   readonly onBeforeNavigate?: (() => void) | undefined;
   readonly onDelegatedLayoutChange?:
-    | ((parentKey: string, snapshot: SidebarDelegatedLayoutSnapshot) => void)
+    | ((parentKey: string, snapshot: SidebarDelegatedLayoutSnapshot | null) => void)
     | undefined;
 }
 
@@ -290,37 +295,64 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
   const projection = useAtomValue(environmentThreadDetails.subagentsSourceAtom(parentRef));
   const detailStatus = useAtomValue(environmentThreadDetails.statusAtom(parentRef));
   const childShellsComplete = useSubagentChildShellsComplete(parentRef);
+  const environmentShellAuthority = useAtomValue(delegatedEnvironmentShellAuthorityAtom);
   const hiddenThreadKeys = useHiddenThreadKeys();
+  const normalizedHiddenKeys =
+    hiddenThreadKeys.size === 0 ? null : normalizeExcludedDelegatedKeys(hiddenThreadKeys);
   const excludedScopedKeys =
-    hiddenThreadKeys.size === 0
+    normalizedHiddenKeys === null
       ? props.excludedScopedKeys
       : props.excludedScopedKeys.size === 0
-        ? hiddenThreadKeys
-        : new Set([...props.excludedScopedKeys, ...hiddenThreadKeys]);
+        ? normalizedHiddenKeys
+        : new Set([...props.excludedScopedKeys, ...normalizedHiddenKeys]);
   const rows = deriveSidebarDelegatedChildren({
     parentRef,
     projection,
     connectedChildren: props.connectedChildren,
     connectedEnvironmentIds: props.connectedEnvironmentIds,
     excludedScopedKeys,
+    environmentShellAuthority,
     childShellsComplete,
     environmentLabelById: props.environmentLabelById,
     resolve: messages,
   });
   const rowSignature = rows.map((row) => row.key).join("|");
+  const rawConnectedSignature = props.connectedChildren
+    .map((child) => scopedThreadKey(scopeThreadRef(child.environmentId, child.id)))
+    .toSorted()
+    .join("|");
+  const activeCount = rows.filter((row) => row.active).length;
   const authoritative =
     rows.length > 0 || projection !== null || detailStatus === "live" || detailStatus === "deleted";
+  const loading = !authoritative && rows.length === 0;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the parent sidebar list to refresh layout measurements and shift guard when expanded delegated rows hydrate or change
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the parent sidebar list to refresh layout measurements and shift guard on placeholder/hydrated transitions and row changes
   useLayoutEffect(() => {
     onDelegatedLayoutChange?.(parentKey, {
       count: rows.length,
+      activeCount,
       signature: rowSignature,
+      rawConnectedSignature,
+      loading,
       authoritative,
     });
-  }, [authoritative, onDelegatedLayoutChange, parentKey, rowSignature, rows.length]);
+  }, [
+    activeCount,
+    authoritative,
+    loading,
+    onDelegatedLayoutChange,
+    parentKey,
+    rawConnectedSignature,
+    rowSignature,
+    rows.length,
+  ]);
 
-  const loading = !authoritative && rows.length === 0;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears rendered layout state on unmount without erasing remembered disclosure counts
+  useLayoutEffect(() => {
+    return () => {
+      onDelegatedLayoutChange?.(parentKey, null);
+    };
+  }, [onDelegatedLayoutChange, parentKey]);
 
   return (
     <div

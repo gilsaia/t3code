@@ -1,17 +1,22 @@
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
+  OrchestrationV2ShellSnapshot,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 
 import { scopedThreadKey, scopeThreadRef } from "../environment/scoped.ts";
+import { threadKey } from "./entities.ts";
 import { presentThreadShell, type EnvironmentThreadShell } from "./models.ts";
+import { applyShellStreamEventsWithStatus } from "./shellReducer.ts";
 import {
   canExpandDelegatedTree,
   collectArchivedDelegatedChildKeys,
+  deriveDelegatedEnvironmentShellAuthority,
   deriveSidebarDelegatedChildren,
   deriveThreadSubagentsOverview,
   deriveThreadTurnSubagents,
@@ -19,7 +24,9 @@ import {
   hasActiveDelegatedChildren,
   hasAnyThreadSubagents,
   indexConnectedDelegatedChildren,
+  normalizeExcludedDelegatedKeys,
   resolveDelegatedProviderDriver,
+  resolveParentDelegatedPresentation,
   resolveSubagentPillSegment,
   resolveSubagentStopTarget,
 } from "./threadSubagents.ts";
@@ -1334,6 +1341,315 @@ describe("sidebar cross-machine delegated tree helpers", () => {
       status: "completed",
       modelSlug: "gpt-5.4-codex",
       completedAt: "2026-06-20T00:04:30.000Z",
+    });
+  });
+
+  it("excludes archived remote children removed via thread.removed reducer delta while preserving disconnected and older-settled inconclusive remotes", () => {
+    const removedRemoteId = ThreadId.make("remote-archived-via-delta");
+    const olderSettledRemoteId = ThreadId.make("remote-older-settled");
+    const disconnectedEnv = EnvironmentId.make("env-offline-remote");
+    const disconnectedRemoteId = ThreadId.make("remote-case-a-only");
+
+    const liveRemoteShell = makePresentedShell(linuxEnv, {
+      id: removedRemoteId,
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const initialSnapshot: OrchestrationV2ShellSnapshot = {
+      schemaVersion: 1,
+      snapshotSequence: 10,
+      eventLogId: "log-linux",
+      projects: [],
+      threads: [liveRemoteShell.source],
+      archivedThreads: [],
+      olderSettled: {
+        before: "2026-06-20T00:03:00.000Z",
+        asOfSequence: 10,
+        counts: [{ projectId: ProjectId.make("project-1"), count: 1 }],
+      },
+    };
+    const { snapshot: afterRemoval } = applyShellStreamEventsWithStatus(initialSnapshot, [
+      {
+        kind: "thread.removed",
+        sequence: 11,
+        location: "active",
+        threadId: removedRemoteId,
+      },
+    ]);
+    expect(afterRemoval.threads).toHaveLength(0);
+
+    const authority = deriveDelegatedEnvironmentShellAuthority([
+      [
+        linuxEnv,
+        {
+          status: "live",
+          removedAt: new Map([[removedRemoteId, 11]]),
+          snapshot: Option.some(afterRemoval),
+        },
+      ],
+      [
+        disconnectedEnv,
+        {
+          status: "cached",
+          removedAt: new Map(),
+          snapshot: Option.none(),
+        },
+      ],
+    ]);
+
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [finishedRun],
+        subagents: [
+          subagent({
+            id: "removed-remote",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: removedRemoteId,
+              label: "Linux-Dev (.15)",
+            },
+            status: "completed",
+            startedAt: at("2026-06-20T00:04:00.000Z"),
+            completedAt: at("2026-06-20T00:05:00.000Z"),
+            updatedAt: at("2026-06-20T00:05:00.000Z"),
+          }),
+          subagent({
+            id: "older-settled-remote",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: olderSettledRemoteId,
+              label: "Linux-Dev (.15)",
+            },
+            status: "completed",
+            startedAt: at("2026-06-20T00:01:00.000Z"),
+            completedAt: at("2026-06-20T00:02:00.000Z"),
+            updatedAt: at("2026-06-20T00:02:00.000Z"),
+          }),
+          subagent({
+            id: "disconnected-remote",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: disconnectedEnv,
+              threadId: disconnectedRemoteId,
+              label: "Offline Box",
+            },
+            status: "completed",
+            startedAt: at("2026-06-20T00:06:00.000Z"),
+            completedAt: at("2026-06-20T00:07:00.000Z"),
+            updatedAt: at("2026-06-20T00:07:00.000Z"),
+          }),
+        ],
+      },
+      connectedChildren: [],
+      environmentShellAuthority: authority,
+      environmentLabelById: envLabels,
+    });
+
+    expect(rows.map((row) => row.threadId)).toEqual([olderSettledRemoteId, disconnectedRemoteId]);
+  });
+
+  it("normalizes null-byte threadKey exclusions so hidden threads exclude matching projected rows", () => {
+    const hiddenRemoteId = ThreadId.make("hidden-remote-child");
+    const visibleRemoteId = ThreadId.make("visible-remote-child");
+    const hiddenKey = threadKey({ environmentId: linuxEnv, threadId: hiddenRemoteId });
+
+    expect(normalizeExcludedDelegatedKeys([hiddenKey]).has(`${linuxEnv}:${hiddenRemoteId}`)).toBe(
+      true,
+    );
+
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [finishedRun],
+        subagents: [
+          subagent({
+            id: "hidden-rec",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: hiddenRemoteId,
+              label: "Linux-Dev (.15)",
+            },
+            status: "completed",
+          }),
+          subagent({
+            id: "visible-rec",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: visibleRemoteId,
+              label: "Linux-Dev (.15)",
+            },
+            status: "completed",
+          }),
+        ],
+      },
+      connectedChildren: [],
+      excludedScopedKeys: new Set([hiddenKey]),
+    });
+
+    expect(rows.map((row) => row.threadId)).toEqual([visibleRemoteId]);
+  });
+
+  it("prevents cross-machine clock skew from flipping a terminal projection back to running and prevents older running shells from bleeding into queued follow-ups", () => {
+    const skewedRemoteId = ThreadId.make("remote-clock-skew");
+    const skewedRunId = RunId.make("remote-run-skew");
+    const followUpRemoteId = ThreadId.make("remote-queued-behind-running");
+
+    // Bug A: Remote host clock is +10m ahead and its shell still reports the same run as running,
+    // while the parent projection already settled `remoteResultRunId` as completed.
+    const skewedRunningShell: EnvironmentThreadShell = {
+      ...makePresentedShell(linuxEnv, {
+        id: skewedRemoteId,
+        status: "running",
+        activeRunId: skewedRunId,
+        activityRunStatus: "running",
+        activityRunStartedAt: at("2026-06-20T00:15:00.000Z"),
+        latestRunId: skewedRunId,
+        latestRunRequestedAt: at("2026-06-20T00:15:00.000Z"),
+        latestRunStartedAt: at("2026-06-20T00:15:00.000Z"),
+        latestRunCompletedAt: null,
+        updatedAt: at("2026-06-20T00:15:05.000Z"),
+        delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+      }),
+      connectionPhase: "connected",
+    };
+
+    // Bug B: Parent queued a pending follow-up (`startedAt: null`, `updatedAt: 00:05:00`) while the
+    // remote shell is still running the previous run (`00:01:00`).
+    const olderRunningShell: EnvironmentThreadShell = {
+      ...makePresentedShell(linuxEnv, {
+        id: followUpRemoteId,
+        status: "running",
+        activeRunId: RunId.make("remote-run-old"),
+        activityRunStatus: "running",
+        activityRunStartedAt: at("2026-06-20T00:01:00.000Z"),
+        latestRunId: RunId.make("remote-run-old"),
+        latestRunRequestedAt: at("2026-06-20T00:01:00.000Z"),
+        latestRunStartedAt: at("2026-06-20T00:01:00.000Z"),
+        latestRunCompletedAt: null,
+        updatedAt: at("2026-06-20T00:01:30.000Z"),
+        delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+      }),
+      connectionPhase: "connected",
+    };
+
+    const rows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: {
+        runs: [activeRun],
+        subagents: [
+          subagent({
+            id: "skew-rec",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: skewedRemoteId,
+              label: "Linux-Dev (.15)",
+            },
+            remoteResultRunId: skewedRunId,
+            status: "completed",
+            startedAt: at("2026-06-20T00:01:00.000Z"),
+            completedAt: at("2026-06-20T00:02:00.000Z"),
+            updatedAt: at("2026-06-20T00:02:00.000Z"),
+          }),
+          subagent({
+            id: "followup-queued-rec",
+            driver: ProviderDriverKind.make("remote"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            remoteChild: {
+              environmentId: linuxEnv,
+              threadId: followUpRemoteId,
+              label: "Linux-Dev (.15)",
+            },
+            status: "pending",
+            startedAt: null,
+            updatedAt: at("2026-06-20T00:05:00.000Z"),
+          }),
+        ],
+      },
+      connectedChildren: [skewedRunningShell, olderRunningShell],
+      connectedEnvironmentIds: new Set([macEnv, linuxEnv]),
+      environmentLabelById: envLabels,
+    });
+
+    const byId = new Map(rows.map((row) => [row.threadId, row]));
+    expect(byId.get(skewedRemoteId)).toMatchObject({
+      status: "completed",
+      statusTone: "done",
+      active: false,
+      completedAt: "2026-06-20T00:02:00.000Z",
+    });
+    expect(byId.get(followUpRemoteId)).toMatchObject({
+      status: "pending",
+      startedAt: null,
+    });
+  });
+
+  it("reconciles parent disclosure, badge count, and activity against authoritative merged state and gates raw fallback on freshness", () => {
+    const rolledBackShell = makePresentedShell(linuxEnv, {
+      id: ThreadId.make("rb-shell"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const offlineRunningShell: EnvironmentThreadShell = {
+      ...makePresentedShell(linuxEnv, {
+        id: ThreadId.make("offline-running-shell"),
+        status: "running",
+        activityRunStatus: "running",
+        delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+      }),
+      connectionPhase: "offline",
+    };
+    const idleParent = {
+      runningSubagentCount: 0,
+      remoteWorking: true,
+      pendingBackgroundTasks: [],
+    };
+
+    // Authoritative snapshot resolved to 0 merged rows for the rolled-back shell: suppress ghost disclosure/badge.
+    const rolledBackPresentation = resolveParentDelegatedPresentation({
+      thread: { runningSubagentCount: 0, remoteWorking: false, pendingBackgroundTasks: [] },
+      connectedChildren: [rolledBackShell],
+      connectedEnvironmentIds: new Set([macEnv, linuxEnv]),
+      authoritativeSnapshot: {
+        count: 0,
+        activeCount: 0,
+        signature: "",
+        rawConnectedSignature: scopedThreadKey(scopeThreadRef(linuxEnv, rolledBackShell.id)),
+      },
+    });
+    expect(rolledBackPresentation).toEqual({
+      canExpand: false,
+      hasActive: false,
+      badgeCount: 0,
+    });
+
+    // Offline running shell does not count as live activity in raw fallback either.
+    const offlineFallbackPresentation = resolveParentDelegatedPresentation({
+      thread: idleParent,
+      connectedChildren: [offlineRunningShell],
+      connectedEnvironmentIds: new Set([macEnv]),
+      authoritativeSnapshot: null,
+    });
+    expect(offlineFallbackPresentation).toEqual({
+      canExpand: true,
+      hasActive: false,
+      badgeCount: 1,
     });
   });
 });

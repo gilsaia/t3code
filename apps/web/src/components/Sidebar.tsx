@@ -80,12 +80,11 @@ import {
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import {
-  canExpandDelegatedTree,
   collectArchivedDelegatedChildKeys,
-  hasActiveDelegatedChildren,
   indexConnectedDelegatedChildren,
-  isConnectedDelegatedChildActive,
   partitionProjectionSubagents,
+  resolveParentDelegatedPresentation,
+  type AuthoritativeDelegatedSnapshot,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
 
@@ -399,9 +398,13 @@ function SidebarSortableContext({
   routeThreadKey,
   snoozedThreadCount,
   expandedDelegatedKeys,
+  cardHeight,
+  slimHeight,
 }: Required<
   Omit<Parameters<typeof createSidebarSortingStrategy>[0], "cardHeight" | "slimHeight">
 > & {
+  cardHeight?: number | undefined;
+  slimHeight?: number | undefined;
   dragging: boolean;
   children: ReactNode;
 }) {
@@ -415,6 +418,8 @@ function SidebarSortableContext({
         routeThreadKey,
         snoozedThreadCount,
         expandedDelegatedKeys,
+        ...(cardHeight === undefined ? {} : { cardHeight }),
+        ...(slimHeight === undefined ? {} : { slimHeight }),
       })
     : IDLE_SORTING_STRATEGY;
   return (
@@ -422,6 +427,18 @@ function SidebarSortableContext({
       {children}
     </SortableContext>
   );
+}
+
+/** Measures an expanded <li>'s single-row height from its primary row surface plus <li> vertical padding. */
+function measureRowSurfaceLiHeight(li: HTMLElement | null | undefined): number | undefined {
+  if (!li) return undefined;
+  const surface = li.querySelector<HTMLElement>("[data-sidebar-row]");
+  if (!surface) return undefined;
+  const style = getComputedStyle(li);
+  const paddingY =
+    Number.parseFloat(style.paddingTop || "0") + Number.parseFloat(style.paddingBottom || "0");
+  const height = surface.getBoundingClientRect().height + paddingY;
+  return height > 0 ? height : undefined;
 }
 
 const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map();
@@ -1219,6 +1236,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     readonly contextDrag: boolean;
     /** How far drop hints and a row turning into a card can reach past the list end. */
     readonly reach: number;
+    readonly cardHeight?: number | undefined;
+    readonly slimHeight?: number | undefined;
   } | null>(null);
   const dragSensorRef = useRef<SidebarPointerSensor | null>(null);
   const contextDragKeyRef = useRef<string | null>(null);
@@ -1279,7 +1298,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     () => new Map(),
   );
   const [knownDelegatedByKey, setKnownDelegatedByKey] = useState<
-    ReadonlyMap<string, { readonly count: number; readonly signature: string }>
+    ReadonlyMap<string, AuthoritativeDelegatedSnapshot>
+  >(() => new Map());
+  const [renderedDelegatedLayoutByKey, setRenderedDelegatedLayoutByKey] = useState<
+    ReadonlyMap<string, string>
   >(() => new Map());
   const handleToggleDelegated = useStableCallback(
     (parentKey: string, currentlyExpanded: boolean) => {
@@ -1291,16 +1313,41 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   );
   const handleDelegatedLayoutChange = useStableCallback(
-    (parentKey: string, snapshot: SidebarDelegatedLayoutSnapshot) => {
+    (parentKey: string, snapshot: SidebarDelegatedLayoutSnapshot | null) => {
+      setRenderedDelegatedLayoutByKey((current) => {
+        if (snapshot === null) {
+          if (!current.has(parentKey)) return current;
+          const next = new Map(current);
+          next.delete(parentKey);
+          return next;
+        }
+        const token = snapshot.loading
+          ? "loading"
+          : `ready:${snapshot.count}:${snapshot.signature}`;
+        if (current.get(parentKey) === token) return current;
+        const next = new Map(current);
+        next.set(parentKey, token);
+        return next;
+      });
       // Do not clear a previously known parent to 0 while its Case A projection is still hydrating.
-      if (!snapshot.authoritative && snapshot.count === 0) return;
+      if (snapshot === null || (!snapshot.authoritative && snapshot.count === 0)) return;
       setKnownDelegatedByKey((current) => {
         const prior = current.get(parentKey);
-        if (prior?.count === snapshot.count && prior?.signature === snapshot.signature) {
+        if (
+          prior?.count === snapshot.count &&
+          prior.activeCount === snapshot.activeCount &&
+          prior.signature === snapshot.signature &&
+          prior.rawConnectedSignature === snapshot.rawConnectedSignature
+        ) {
           return current;
         }
         const next = new Map(current);
-        next.set(parentKey, { count: snapshot.count, signature: snapshot.signature });
+        next.set(parentKey, {
+          count: snapshot.count,
+          activeCount: snapshot.activeCount,
+          signature: snapshot.signature,
+          rawConnectedSignature: snapshot.rawConnectedSignature,
+        });
         return next;
       });
     },
@@ -2539,14 +2586,30 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       '[data-testid="sidebar-working-header"], [data-testid="sidebar-snoozed-header"], [data-testid="sidebar-settled-header"]',
     );
     const scale = labelHeight / SIDEBAR_DRAG_LABEL_HEIGHT;
+    const measuredCardHeight =
+      list
+        ?.querySelector('li:not([data-delegated-expanded]) [data-testid="sidebar-row-card"]')
+        ?.closest("li")
+        ?.getBoundingClientRect().height ??
+      measureRowSurfaceLiHeight(
+        list
+          ?.querySelector('li[data-delegated-expanded] [data-testid="sidebar-row-card"]')
+          ?.closest<HTMLElement>("li"),
+      );
+    const measuredSlimHeight =
+      list
+        ?.querySelector('li:not([data-delegated-expanded]) [data-testid="sidebar-row-slim"]')
+        ?.closest("li")
+        ?.getBoundingClientRect().height ??
+      measureRowSurfaceLiHeight(
+        list
+          ?.querySelector('li[data-delegated-expanded] [data-testid="sidebar-row-slim"]')
+          ?.closest<HTMLElement>("li"),
+      );
     // Match the sorting strategy's measured card height and fallback when the list has only slim rows.
     const cardGrowth =
       activeSection === "settled" || activeSection === "snoozed"
-        ? (list
-            ?.querySelector('li:not([data-delegated-expanded]) [data-testid="sidebar-row-card"]')
-            ?.closest("li")
-            ?.getBoundingClientRect().height ?? 82 * scale) -
-          36 * scale
+        ? (measuredCardHeight ?? 82 * scale) - (measuredSlimHeight ?? 36 * scale)
         : 0;
     const hints =
       Number(
@@ -2562,6 +2625,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       targetSection: activeSection,
       targetGroup: outlines.get(activeKey)?.group.id ?? null,
       contextDrag: false,
+      cardHeight: measuredCardHeight,
+      slimHeight: measuredSlimHeight,
       // Two labels, the hints, and a slim row turning into a card, less the space above the shelves
       // and the room the list gains for the labels.
       reach:
@@ -2702,26 +2767,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   }, [cancelThreadDrag, dragState, sidebarListItems]);
   const resolveDelegatedState = (thread: EnvironmentThreadShell, threadKey: string) => {
     const connectedChildren = connectedDelegatedByParent.get(threadKey) ?? EMPTY_THREADS;
-    const hasActive = hasActiveDelegatedChildren(thread, connectedChildren);
     const known = knownDelegatedByKey.get(threadKey);
-    const knownCount = known?.count ?? 0;
-    const hasKnown =
-      knownCount > 0 || (threadKey === routeRowThreadKey && routeRowHasProjectionSubagents);
-    const canExpand = canExpandDelegatedTree(thread, connectedChildren, hasKnown);
+    const presentation = resolveParentDelegatedPresentation({
+      thread,
+      connectedChildren,
+      connectedEnvironmentIds: connectedEnvironmentIdSet,
+      authoritativeSnapshot: known,
+      expandedNow: renderedDelegatedLayoutByKey.has(threadKey),
+      routeHasProjectionSubagents:
+        threadKey === routeRowThreadKey && routeRowHasProjectionSubagents,
+    });
     const manualOverride = delegatedToggleByKey.get(threadKey);
-    const expanded = canExpand && (manualOverride ?? hasActive);
-    const runningCount = Math.max(
-      thread.runningSubagentCount ?? 0,
-      thread.pendingBackgroundTasks.filter((task) => task.kind === "subagent").length,
-      connectedChildren.filter(isConnectedDelegatedChildActive).length,
-    );
-    const badgeCount = Math.max(knownCount, connectedChildren.length, runningCount);
+    const expanded = presentation.canExpand && (manualOverride ?? presentation.hasActive);
     return {
       connectedChildren,
-      hasActive,
-      canExpand,
+      hasActive: presentation.hasActive,
+      canExpand: presentation.canExpand,
       expanded,
-      badgeCount,
+      badgeCount: presentation.badgeCount,
       knownSignature: known?.signature ?? "",
     };
   };
@@ -2733,9 +2796,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const state = resolveDelegatedState(thread, key);
     if (state.expanded) {
       expandedDelegatedKeysList.push(key);
-      delegatedLayoutParts.push(
-        `${key}:${knownDelegatedByKey.get(key)?.count ?? state.connectedChildren.length}:${state.knownSignature}`,
-      );
+      delegatedLayoutParts.push(`${key}:${renderedDelegatedLayoutByKey.get(key) ?? "mounting"}`);
     }
   }
   const expandedDelegatedKeys =
@@ -4159,6 +4220,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 routeThreadKey={routeRowThreadKey}
                 snoozedThreadCount={snoozedThreads.length}
                 expandedDelegatedKeys={expandedDelegatedKeys}
+                cardHeight={dragState?.cardHeight}
+                slimHeight={dragState?.slimHeight}
               >
                 <ul
                   ref={attachTreeRef}

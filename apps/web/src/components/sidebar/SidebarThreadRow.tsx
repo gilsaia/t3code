@@ -970,7 +970,7 @@ type SidebarThreadRowProps = {
     | undefined;
   onToggleDelegated?: ((threadKey: string, currentlyExpanded: boolean) => void) | undefined;
   onDelegatedLayoutChange?:
-    | ((parentKey: string, snapshot: SidebarDelegatedLayoutSnapshot) => void)
+    | ((parentKey: string, snapshot: SidebarDelegatedLayoutSnapshot | null) => void)
     | undefined;
   onBeforeDelegatedNavigate?: (() => void) | undefined;
 };

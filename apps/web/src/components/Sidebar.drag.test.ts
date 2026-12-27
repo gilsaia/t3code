@@ -570,6 +570,36 @@ describe("sidebar drag projection", () => {
     expect(activeToSettled({ ...activeBase, rects: activeRects, index: 5 })?.y).toBe(-201);
     expect(activeToSettled({ ...activeBase, rects: activeRects, index: 6 })?.y).toBe(-46);
   });
+
+  it("uses measured primary row surface cardHeight when every card in the list is expanded", () => {
+    const items = [
+      pinnedHeader,
+      divider,
+      thread("a1", "active"),
+      settledHeader,
+      thread("s1", "settled"),
+    ];
+    // Compact card layout has 60px card surface + 100px subtree = 160px total expanded <li> height.
+    const compactCardHeight = 60;
+    const subtreeHeight = 100;
+    const base = layout(items, "s1", "a1", 1, compactCardHeight);
+    const rects = base.rects.map((rect, index) =>
+      index === 2
+        ? { ...rect, height: rect.height + subtreeHeight, bottom: rect.bottom + subtreeHeight }
+        : index > 2
+          ? { ...rect, top: rect.top + subtreeHeight, bottom: rect.bottom + subtreeHeight }
+          : rect,
+    );
+    const strategy = createSidebarSortingStrategy({
+      items,
+      settledOrder: ["s1"],
+      settledExpanded: true,
+      expandedDelegatedKeys: new Set(["a1"]),
+      cardHeight: compactCardHeight,
+    });
+    // Slim `s1` moving into Active reserves the measured 60px surface (+ 1px gap = 61px), not 83px.
+    expect(strategy({ ...base, rects, index: 2 })?.y).toBe(61);
+  });
 });
 
 describe("lifted card clearance", () => {
