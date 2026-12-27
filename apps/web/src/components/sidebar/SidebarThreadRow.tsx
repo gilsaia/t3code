@@ -958,6 +958,7 @@ type SidebarThreadRowProps = {
   delegatedExpanded?: boolean | undefined;
   hasActiveDelegated?: boolean | undefined;
   delegatedBadgeCount?: number | undefined;
+  delegatedParentFresh?: boolean | undefined;
   delegatedParentSignalSignature?: string | undefined;
   connectedDelegatedChildren?: ReadonlyArray<EnvironmentThreadShell> | undefined;
   connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
@@ -1953,6 +1954,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       <SidebarDelegatedTree
         parentRef={threadRef}
         parentKey={threadKey}
+        parentFresh={props.delegatedParentFresh}
         parentSignalSignature={props.delegatedParentSignalSignature}
         connectedChildren={props.connectedDelegatedChildren ?? EMPTY_DELEGATED_CHILDREN}
         connectedEnvironmentIds={props.connectedEnvironmentIds ?? EMPTY_ENVIRONMENT_ID_SET}

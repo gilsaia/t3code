@@ -30,6 +30,7 @@ import {
   normalizeExcludedDelegatedKeys,
   ratchetKnownDelegatedSnapshots,
   resolveDelegatedProviderDriver,
+  resolveDelegatedTreeSnapshotAuthority,
   resolveParentDelegatedPresentation,
   resolveSubagentPillSegment,
   resolveSubagentStopTarget,
@@ -2218,5 +2219,348 @@ describe("sidebar cross-machine delegated tree helpers", () => {
     expect(third).not.toBe(first);
     expect(third.liveEnvironments.get(linuxEnv)).toBe(first.liveEnvironments.get(linuxEnv));
     expect(third.removedScopedKeys).toBe(first.removedScopedKeys);
+  });
+
+  it("clears stale activity on parent disconnect across collapsed snapshots, raw fallback, and merged rows, and restores activity on reconnect", () => {
+    const bothOnline = new Set([macEnv, linuxEnv]);
+    const onlyRemoteOnline = new Set([linuxEnv]);
+
+    const activeParent = makePresentedShell(macEnv, {
+      id: parentId,
+      status: "running",
+      activeRunId: RunId.make("parent-run-1"),
+      latestRunId: RunId.make("parent-run-1"),
+      runningSubagentCount: 1,
+    });
+    const onlineProjectionSnapshot: AuthoritativeDelegatedSnapshot = {
+      count: 1,
+      activeCount: 1,
+      signature: "subagent:native-1",
+      childKeys: ["subagent:native-1"],
+      rawConnectedSignature: "",
+      parentSignalSignature: buildParentDelegatedSignalSignature(activeParent, bothOnline),
+    };
+
+    // (a) Parent disconnects while collapsed: invalidates active projection-only snapshot and gates raw parent fallback counts.
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: { ...activeParent, remoteWorking: true },
+        connectedChildren: [],
+        connectedEnvironmentIds: onlyRemoteOnline,
+        authoritativeSnapshot: onlineProjectionSnapshot,
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: false,
+      badgeCount: 1,
+    });
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: { ...activeParent, connectionPhase: "offline", remoteWorking: true },
+        connectedChildren: [],
+        connectedEnvironmentIds: bothOnline,
+        authoritativeSnapshot: null,
+      }),
+    ).toEqual({
+      canExpand: false,
+      hasActive: false,
+      badgeCount: 0,
+    });
+
+    // (b) Disconnected parent's running projection merged with a connected remote shell reporting an
+    // earlier completed run suppresses stale projected activity and ticking timer.
+    const remoteChildId = ThreadId.make("remote-merged-child");
+    const remoteCompletedEarlierRunShell = makePresentedShell(linuxEnv, {
+      id: remoteChildId,
+      status: "idle",
+      activeRunId: null,
+      latestRunId: RunId.make("remote-run-1"),
+      latestRunRequestedAt: at("2026-06-20T00:01:00.000Z"),
+      latestRunStartedAt: at("2026-06-20T00:01:01.000Z"),
+      latestRunCompletedAt: at("2026-06-20T00:02:00.000Z"),
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const runningFollowUpProjection = {
+      runs: [activeRun],
+      subagents: [
+        subagent({
+          id: "remote-run-2-rec",
+          driver: ProviderDriverKind.make("remote"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          childThreadId: null,
+          remoteChild: {
+            environmentId: linuxEnv,
+            threadId: remoteChildId,
+            label: "Linux-Dev (.15)",
+            runId: RunId.make("remote-run-2"),
+          },
+          status: "running",
+          startedAt: at("2026-06-20T00:05:00.000Z"),
+          updatedAt: at("2026-06-20T00:05:05.000Z"),
+        }),
+      ],
+    };
+
+    const disconnectedMergedRows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: runningFollowUpProjection,
+      connectedChildren: [remoteCompletedEarlierRunShell],
+      connectedEnvironmentIds: onlyRemoteOnline,
+      environmentLabelById: envLabels,
+    });
+    expect(disconnectedMergedRows[0]).toMatchObject({
+      threadId: remoteChildId,
+      status: "idle",
+      statusTone: "stopped",
+      active: false,
+      startedAt: null,
+      completedAt: null,
+    });
+
+    // If the fresh connected remote shell independently runs live work while parent is offline, live activity still shows.
+    const liveRemoteRunningShell = makePresentedShell(linuxEnv, {
+      id: remoteChildId,
+      status: "running",
+      activityRunStatus: "running",
+      activeRunId: RunId.make("remote-run-2"),
+      activityRunStartedAt: at("2026-06-20T00:05:02.000Z"),
+      latestRunId: RunId.make("remote-run-2"),
+      latestRunRequestedAt: at("2026-06-20T00:05:00.000Z"),
+      latestRunStartedAt: at("2026-06-20T00:05:02.000Z"),
+      latestRunCompletedAt: null,
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+    const independentlyLiveRows = deriveSidebarDelegatedChildren({
+      parentRef,
+      projection: runningFollowUpProjection,
+      connectedChildren: [liveRemoteRunningShell],
+      connectedEnvironmentIds: onlyRemoteOnline,
+      environmentLabelById: envLabels,
+    });
+    expect(independentlyLiveRows[0]).toMatchObject({
+      threadId: remoteChildId,
+      status: "running",
+      statusTone: "working",
+      active: true,
+      startedAt: "2026-06-20T00:05:02.000Z",
+    });
+
+    // (c) Reconnection invalidates an offline-suppressed snapshot and restores genuine live activity.
+    const offlineSuppressedSnapshot: AuthoritativeDelegatedSnapshot = {
+      count: 1,
+      activeCount: 0,
+      signature: scopedThreadKey(scopeThreadRef(linuxEnv, remoteChildId)),
+      childKeys: [scopedThreadKey(scopeThreadRef(linuxEnv, remoteChildId))],
+      rawConnectedSignature: buildConnectedDelegatedSignature(
+        [remoteCompletedEarlierRunShell],
+        onlyRemoteOnline,
+      ),
+      parentSignalSignature: buildParentDelegatedSignalSignature(activeParent, onlyRemoteOnline),
+    };
+    const ratchetedOnReconnect = ratchetKnownDelegatedSnapshots({
+      current: new Map([[parentKey, offlineSuppressedSnapshot]]),
+      threadByKey: new Map([[parentKey, { ...activeParent, runningSubagentCount: 0 }]]),
+      connectedByParent: new Map([[parentKey, [remoteCompletedEarlierRunShell]]]),
+      connectedEnvironmentIds: bothOnline,
+    });
+    expect(ratchetedOnReconnect.get(parentKey)?.parentSignalSignature?.startsWith("0|")).toBe(true);
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: activeParent,
+        connectedChildren: [remoteCompletedEarlierRunShell],
+        connectedEnvironmentIds: bothOnline,
+        authoritativeSnapshot: offlineSuppressedSnapshot,
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: true,
+      badgeCount: 1,
+    });
+  });
+
+  it("treats cached and synchronizing detail projections as provisional while connected so newly running delegations are not prematurely suppressed", () => {
+    const connectedEnvs = new Set([macEnv]);
+    const runningParent = makePresentedShell(macEnv, {
+      id: parentId,
+      status: "running",
+      activeRunId: RunId.make("parent-run-2"),
+      latestRunId: RunId.make("parent-run-2"),
+      runningSubagentCount: 1,
+    });
+
+    let knownByKey: ReadonlyMap<string, AuthoritativeDelegatedSnapshot> = new Map();
+
+    // Cached 0-agent projection and synchronizing 1-settled-agent projection are provisional while connected.
+    for (const detailStatus of ["empty", "cached", "synchronizing"] as const) {
+      const zeroAuth = resolveDelegatedTreeSnapshotAuthority({
+        detailStatus,
+        parentFresh: true,
+        count: 0,
+      });
+      expect(zeroAuth).toEqual({ authoritative: false, loading: true });
+
+      const provisionalRowsAuth = resolveDelegatedTreeSnapshotAuthority({
+        detailStatus,
+        parentFresh: true,
+        count: 1,
+      });
+      expect(provisionalRowsAuth).toEqual({ authoritative: false, loading: false });
+
+      knownByKey = updateKnownDelegatedSnapshot(knownByKey, parentKey, {
+        count: 0,
+        activeCount: 0,
+        signature: "",
+        childKeys: [],
+        rawConnectedSignature: "",
+        parentSignalSignature: buildParentDelegatedSignalSignature(runningParent, connectedEnvs),
+        ...zeroAuth,
+      });
+      expect(knownByKey.has(parentKey)).toBe(false);
+    }
+
+    // Tree stays active and expanded while waiting for live detail hydration.
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: runningParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        authoritativeSnapshot: knownByKey.get(parentKey),
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: true,
+      badgeCount: 1,
+    });
+
+    // Once detailStatus reaches "live" with the newly running delegation, it commits authoritatively.
+    const liveAuth = resolveDelegatedTreeSnapshotAuthority({
+      detailStatus: "live",
+      parentFresh: true,
+      count: 1,
+    });
+    expect(liveAuth).toEqual({ authoritative: true, loading: false });
+    knownByKey = updateKnownDelegatedSnapshot(knownByKey, parentKey, {
+      count: 1,
+      activeCount: 1,
+      signature: "subagent:new-live",
+      childKeys: ["subagent:new-live"],
+      rawConnectedSignature: "",
+      parentSignalSignature: buildParentDelegatedSignalSignature(runningParent, connectedEnvs),
+      ...liveAuth,
+    });
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: runningParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        authoritativeSnapshot: knownByKey.get(parentKey),
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: true,
+      badgeCount: 1,
+    });
+
+    // Offline parent treats cached detail as settled without infinite loading.
+    expect(
+      resolveDelegatedTreeSnapshotAuthority({
+        detailStatus: "cached",
+        parentFresh: false,
+        count: 0,
+      }),
+    ).toEqual({ authoritative: true, loading: false });
+  });
+
+  it("reconciles remembered child keys on collapsed parents when children are archived or hidden while preserving inconclusive siblings", () => {
+    const connectedEnvs = new Set([macEnv, linuxEnv]);
+    const idleParent = makePresentedShell(macEnv, {
+      id: parentId,
+      status: "idle",
+      runningSubagentCount: 0,
+    });
+    const soleChildId = ThreadId.make("sole-archived-child");
+    const soleChildKey = scopedThreadKey(scopeThreadRef(linuxEnv, soleChildId));
+    const soleChildShell = makePresentedShell(linuxEnv, {
+      id: soleChildId,
+      status: "idle",
+      delegatedFrom: { environmentId: macEnv, threadId: parentId, title: "Commander" },
+    });
+
+    const soleRememberedSnapshot: AuthoritativeDelegatedSnapshot = {
+      count: 1,
+      activeCount: 0,
+      signature: soleChildKey,
+      childKeys: [soleChildKey],
+      rawConnectedSignature: buildConnectedDelegatedSignature([soleChildShell], connectedEnvs),
+      parentSignalSignature: buildParentDelegatedSignalSignature(idleParent, connectedEnvs),
+    };
+
+    // Archiving the sole remembered child drops connectedChildren to [] and records exclusion -> 0 badge, hidden disclosure.
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        excludedScopedKeys: new Set([soleChildKey]),
+        authoritativeSnapshot: soleRememberedSnapshot,
+      }),
+    ).toEqual({
+      canExpand: false,
+      hasActive: false,
+      badgeCount: 0,
+    });
+
+    // Hidden threadKey (null-byte format) or shell authority removal on a Case-A child also reconciles to 0.
+    const caseASnapshot: AuthoritativeDelegatedSnapshot = {
+      count: 1,
+      activeCount: 0,
+      signature: soleChildKey,
+      childKeys: [soleChildKey],
+      rawConnectedSignature: "",
+      parentSignalSignature: buildParentDelegatedSignalSignature(idleParent, connectedEnvs),
+    };
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        excludedScopedKeys: new Set([
+          threadKey({ environmentId: linuxEnv, threadId: soleChildId }),
+        ]),
+        authoritativeSnapshot: caseASnapshot,
+      }),
+    ).toEqual({
+      canExpand: false,
+      hasActive: false,
+      badgeCount: 0,
+    });
+
+    // When one remembered child is archived via shell authority and a sibling on an offline host is merely
+    // absent (inconclusive), only the archived child is subtracted and the inconclusive sibling stays counted.
+    const offlineEnv = EnvironmentId.make("env-offline-peer");
+    const inconclusiveKey = scopedThreadKey(
+      scopeThreadRef(offlineEnv, ThreadId.make("inconclusive-sibling")),
+    );
+    const twoChildrenSnapshot: AuthoritativeDelegatedSnapshot = {
+      count: 2,
+      activeCount: 0,
+      signature: `${soleChildKey}|${inconclusiveKey}`,
+      childKeys: [soleChildKey, inconclusiveKey],
+      rawConnectedSignature: buildConnectedDelegatedSignature([soleChildShell], connectedEnvs),
+      parentSignalSignature: buildParentDelegatedSignalSignature(idleParent, connectedEnvs),
+    };
+    expect(
+      resolveParentDelegatedPresentation({
+        thread: idleParent,
+        connectedChildren: [],
+        connectedEnvironmentIds: connectedEnvs,
+        environmentShellAuthority: { removedScopedKeys: new Set([soleChildKey]) },
+        authoritativeSnapshot: twoChildrenSnapshot,
+      }),
+    ).toEqual({
+      canExpand: true,
+      hasActive: false,
+      badgeCount: 1,
+    });
   });
 });

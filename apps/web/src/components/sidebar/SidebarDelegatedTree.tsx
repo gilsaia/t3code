@@ -5,7 +5,8 @@ import {
   buildConnectedDelegatedSignature,
   deriveSidebarDelegatedChildren,
   formatDelegatedProviderModelLabel,
-  normalizeExcludedDelegatedKeys,
+  mergeExcludedDelegatedScopedKeys,
+  resolveDelegatedTreeSnapshotAuthority,
   type DelegatedChildStatusTone,
   type DelegatedLayoutSnapshotUpdate,
   type SidebarDelegatedChildRow,
@@ -77,6 +78,7 @@ export type SidebarDelegatedLayoutSnapshot = DelegatedLayoutSnapshotUpdate;
 export interface SidebarDelegatedTreeProps {
   readonly parentRef: ScopedThreadRef;
   readonly parentKey: string;
+  readonly parentFresh?: boolean | undefined;
   readonly parentSignalSignature?: string | undefined;
   readonly connectedChildren: ReadonlyArray<EnvironmentThreadShell>;
   readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
@@ -293,16 +295,15 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
   const childShellsComplete = useSubagentChildShellsComplete(parentRef);
   const environmentShellAuthority = useAtomValue(delegatedEnvironmentShellAuthorityAtom);
   const hiddenThreadKeys = useHiddenThreadKeys();
-  const normalizedHiddenKeys =
-    hiddenThreadKeys.size === 0 ? null : normalizeExcludedDelegatedKeys(hiddenThreadKeys);
-  const excludedScopedKeys =
-    normalizedHiddenKeys === null
-      ? props.excludedScopedKeys
-      : props.excludedScopedKeys.size === 0
-        ? normalizedHiddenKeys
-        : new Set([...props.excludedScopedKeys, ...normalizedHiddenKeys]);
+  const excludedScopedKeys = mergeExcludedDelegatedScopedKeys(
+    props.excludedScopedKeys,
+    hiddenThreadKeys,
+  );
+  const parentFresh =
+    props.parentFresh ?? props.connectedEnvironmentIds.has(parentRef.environmentId);
   const rows = deriveSidebarDelegatedChildren({
     parentRef,
+    parentFresh,
     projection,
     connectedChildren: props.connectedChildren,
     connectedEnvironmentIds: props.connectedEnvironmentIds,
@@ -318,14 +319,11 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
     props.connectedEnvironmentIds,
   );
   const activeCount = rows.filter((row) => row.active).length;
-  const parentConnected = props.connectedEnvironmentIds.has(parentRef.environmentId);
-  const projectionHydrated =
-    projection !== null ||
-    detailStatus === "live" ||
-    detailStatus === "deleted" ||
-    !parentConnected;
-  const authoritative = projectionHydrated || activeCount > 0;
-  const loading = !projectionHydrated && rows.length === 0;
+  const { authoritative, loading } = resolveDelegatedTreeSnapshotAuthority({
+    detailStatus,
+    parentFresh,
+    count: rows.length,
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the parent sidebar list to refresh layout measurements and shift guard on placeholder/hydrated transitions and row changes
   useLayoutEffect(() => {
@@ -333,6 +331,7 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
       count: rows.length,
       activeCount,
       signature: rowSignature,
+      childKeys: rowSignature.length > 0 ? rowSignature.split("|") : [],
       rawConnectedSignature,
       parentSignalSignature,
       loading,

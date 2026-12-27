@@ -26,6 +26,7 @@ import { sideThreadKindOf } from "../sideThread.ts";
 import { parseThreadKey } from "./entities.ts";
 import type { EnvironmentShellState } from "./environmentShells.ts";
 import type { EnvironmentThreadShell, ThreadRunSummary, ThreadRuntimeSummary } from "./models.ts";
+import type { EnvironmentThreadStatus } from "./threadState.ts";
 import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
 import {
   deriveWorkflowGroups,
@@ -1438,6 +1439,8 @@ export function collectArchivedDelegatedChildKeys(
   return archived;
 }
 
+const EMPTY_NORMALIZED_EXCLUDED_KEYS: ReadonlySet<string> = new Set();
+
 /**
  * Normalizes keys from either `threadKey` (`environmentId\0threadId`) or `scopedThreadKey`
  * (`environmentId:threadId`) into `scopedThreadKey` format.
@@ -1452,6 +1455,24 @@ export function normalizeExcludedDelegatedKeys(keys: Iterable<string>): Readonly
     }
   }
   return normalized;
+}
+
+export function mergeExcludedDelegatedScopedKeys(
+  ...sources: ReadonlyArray<Iterable<string> | undefined>
+): ReadonlySet<string> {
+  let merged: Set<string> | null = null;
+  for (const source of sources) {
+    if (source === undefined) continue;
+    for (const key of source) {
+      merged ??= new Set();
+      if (key.includes("\u0000")) {
+        merged.add(scopedThreadKey(parseThreadKey(key)));
+      } else {
+        merged.add(key);
+      }
+    }
+  }
+  return merged ?? EMPTY_NORMALIZED_EXCLUDED_KEYS;
 }
 
 export interface DelegatedEnvironmentShellAuthorityEntry {
@@ -1691,24 +1712,49 @@ export function isConnectedDelegatedShellFresh(
   return true;
 }
 
+export function isParentDelegatedThreadFresh(
+  thread: {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"];
+  },
+  connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined,
+): boolean {
+  if (thread.connectionPhase !== undefined && thread.connectionPhase !== "connected") {
+    return false;
+  }
+  if (
+    thread.environmentId !== undefined &&
+    connectedEnvironmentIds !== undefined &&
+    !connectedEnvironmentIds.has(thread.environmentId)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function hasActiveDelegatedChildren(
   thread: Pick<
     EnvironmentThreadShell,
     "runningSubagentCount" | "remoteWorking" | "pendingBackgroundTasks"
-  >,
+  > & {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"];
+  },
   connectedChildren: ReadonlyArray<EnvironmentThreadShell>,
   connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined,
 ): boolean {
+  const parentFresh = isParentDelegatedThreadFresh(thread, connectedEnvironmentIds);
   const hasFreshActiveShell = connectedChildren.some(
     (child) =>
       isConnectedDelegatedShellFresh(child, connectedEnvironmentIds) &&
       isConnectedDelegatedChildActive(child),
   );
   return (
-    (thread.runningSubagentCount ?? 0) > 0 ||
-    thread.pendingBackgroundTasks.some((task) => task.kind === "subagent") ||
     hasFreshActiveShell ||
-    (connectedChildren.length === 0 && thread.remoteWorking === true)
+    (parentFresh &&
+      ((thread.runningSubagentCount ?? 0) > 0 ||
+        thread.pendingBackgroundTasks.some((task) => task.kind === "subagent") ||
+        (connectedChildren.length === 0 && thread.remoteWorking === true)))
   );
 }
 
@@ -1716,7 +1762,10 @@ export function canExpandDelegatedTree(
   thread: Pick<
     EnvironmentThreadShell,
     "runningSubagentCount" | "remoteWorking" | "pendingBackgroundTasks"
-  >,
+  > & {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"];
+  },
   connectedChildren: ReadonlyArray<EnvironmentThreadShell>,
   hasKnownSubagents = false,
   connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined,
@@ -1728,12 +1777,14 @@ export function canExpandDelegatedTree(
   );
 }
 
-export const IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE = "0|0:|0|";
+export const IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE = "1|0|0:|0|";
 
 export type ParentDelegatedSignalThread = Pick<
   EnvironmentThreadShell,
   "runningSubagentCount" | "remoteWorking" | "pendingBackgroundTasks"
 > & {
+  readonly environmentId?: EnvironmentId | undefined;
+  readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"];
   readonly runtime?: Pick<ThreadRuntimeSummary, "activeRunId"> | null | undefined;
   readonly latestRun?: Pick<ThreadRunSummary, "runId"> | null | undefined;
   readonly source?: Pick<OrchestrationV2ThreadShell, "activeRunId" | "latestRunId"> | undefined;
@@ -1759,7 +1810,11 @@ export function buildConnectedDelegatedSignature(
     .join("|");
 }
 
-export function buildParentDelegatedSignalSignature(thread: ParentDelegatedSignalThread): string {
+export function buildParentDelegatedSignalSignature(
+  thread: ParentDelegatedSignalThread,
+  connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined,
+): string {
+  const fresh = isParentDelegatedThreadFresh(thread, connectedEnvironmentIds) ? 1 : 0;
   const runningCount = thread.runningSubagentCount ?? 0;
   const pendingSubagentIds = thread.pendingBackgroundTasks
     .filter((task) => task.kind === "subagent")
@@ -1776,7 +1831,28 @@ export function buildParentDelegatedSignalSignature(thread: ParentDelegatedSigna
           "",
       )
     : "";
-  return `${runningCount}|${pendingSubagentIds.length}:${pendingSubagentIds.join(",")}|${remoteWorking}|${runIdentity}`;
+  return `${fresh}|${runningCount}|${pendingSubagentIds.length}:${pendingSubagentIds.join(",")}|${remoteWorking}|${runIdentity}`;
+}
+
+/**
+ * While a parent is connected, only synchronized (`"live"` / `"deleted"`) detail streams may
+ * commit authoritative snapshots; `"cached"` and `"synchronizing"` projections display
+ * provisionally while keeping the live subscription mounted.
+ */
+export function resolveDelegatedTreeSnapshotAuthority(input: {
+  readonly detailStatus: EnvironmentThreadStatus;
+  readonly parentFresh: boolean;
+  readonly count: number;
+}): {
+  readonly authoritative: boolean;
+  readonly loading: boolean;
+} {
+  const authoritative =
+    !input.parentFresh || input.detailStatus === "live" || input.detailStatus === "deleted";
+  return {
+    authoritative,
+    loading: !authoritative && input.count === 0,
+  };
 }
 
 export interface AuthoritativeDelegatedSnapshot {
@@ -1785,11 +1861,24 @@ export interface AuthoritativeDelegatedSnapshot {
   readonly signature: string;
   readonly rawConnectedSignature: string;
   readonly parentSignalSignature?: string | undefined;
+  readonly childKeys?: ReadonlyArray<string> | undefined;
 }
 
 export interface DelegatedLayoutSnapshotUpdate extends AuthoritativeDelegatedSnapshot {
   readonly loading: boolean;
   readonly authoritative: boolean;
+}
+
+function stringArraysEqual(
+  left: ReadonlyArray<string> | undefined,
+  right: ReadonlyArray<string> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined || left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
 }
 
 export function updateRenderedDelegatedLayout(
@@ -1823,7 +1912,8 @@ export function updateKnownDelegatedSnapshot(
     prior.activeCount === snapshot.activeCount &&
     prior.signature === snapshot.signature &&
     prior.rawConnectedSignature === snapshot.rawConnectedSignature &&
-    prior.parentSignalSignature === snapshot.parentSignalSignature
+    prior.parentSignalSignature === snapshot.parentSignalSignature &&
+    stringArraysEqual(prior.childKeys, snapshot.childKeys)
   ) {
     return current;
   }
@@ -1834,13 +1924,14 @@ export function updateKnownDelegatedSnapshot(
     signature: snapshot.signature,
     rawConnectedSignature: snapshot.rawConnectedSignature,
     parentSignalSignature: snapshot.parentSignalSignature,
+    childKeys: snapshot.childKeys,
   });
   return next;
 }
 
 /**
- * Ratchets settled snapshots down to the idle parent signature once a lagging parent shell clears
- * its running count, so a later subagent spawn (`0 -> 1`) in the same parent run invalidates it.
+ * Ratchets settled online snapshots down to the idle parent signature once a lagging parent shell
+ * clears its running count, so a later subagent spawn (`0 -> 1`) in the same run invalidates it.
  */
 export function ratchetKnownDelegatedSnapshots(input: {
   readonly current: ReadonlyMap<string, AuthoritativeDelegatedSnapshot>;
@@ -1854,13 +1945,17 @@ export function ratchetKnownDelegatedSnapshots(input: {
     if (
       known.activeCount !== 0 ||
       known.parentSignalSignature === undefined ||
-      known.parentSignalSignature === IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE
+      known.parentSignalSignature === IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE ||
+      known.parentSignalSignature.startsWith("0|")
     ) {
       continue;
     }
     const thread = input.threadByKey.get(key);
     if (thread === undefined) continue;
-    if (buildParentDelegatedSignalSignature(thread) !== IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE) {
+    if (
+      buildParentDelegatedSignalSignature(thread, input.connectedEnvironmentIds) !==
+      IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE
+    ) {
       continue;
     }
     const rawConnected = buildConnectedDelegatedSignature(
@@ -1880,12 +1975,17 @@ export function ratchetKnownDelegatedSnapshots(input: {
 /**
  * Reconciles parent disclosure, badge count, and live activity with the authoritative merged child
  * snapshot strictly via underlying parent/child signal signatures (decoupled from mount state),
- * and gates raw fallback shell activity on connection freshness.
+ * reconciles remembered child keys against explicit archive/removal/hidden exclusions, and gates
+ * raw fallback activity on both parent and child connection freshness.
  */
 export function resolveParentDelegatedPresentation(input: {
   readonly thread: ParentDelegatedSignalThread;
   readonly connectedChildren: ReadonlyArray<EnvironmentThreadShell>;
   readonly connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
+  readonly excludedScopedKeys?: ReadonlySet<string> | undefined;
+  readonly environmentShellAuthority?:
+    | Pick<DelegatedEnvironmentShellAuthority, "removedScopedKeys">
+    | undefined;
   readonly authoritativeSnapshot?: AuthoritativeDelegatedSnapshot | null | undefined;
   readonly routeHasProjectionSubagents?: boolean | undefined;
 }): {
@@ -1893,37 +1993,80 @@ export function resolveParentDelegatedPresentation(input: {
   readonly hasActive: boolean;
   readonly badgeCount: number;
 } {
+  const excludedKeys = mergeExcludedDelegatedScopedKeys(
+    input.excludedScopedKeys,
+    input.environmentShellAuthority?.removedScopedKeys,
+  );
   const rawConnectedSignature = buildConnectedDelegatedSignature(
     input.connectedChildren,
     input.connectedEnvironmentIds,
   );
-  const parentSignalSignature = buildParentDelegatedSignalSignature(input.thread);
+  const parentFresh = isParentDelegatedThreadFresh(input.thread, input.connectedEnvironmentIds);
+  const parentSignalSignature = buildParentDelegatedSignalSignature(
+    input.thread,
+    input.connectedEnvironmentIds,
+  );
   const parentOwnPendingSubagents = input.thread.pendingBackgroundTasks.filter(
     (task) => task.kind === "subagent",
   ).length;
-  const parentOwnRunning = Math.max(
-    input.thread.runningSubagentCount ?? 0,
-    parentOwnPendingSubagents,
-  );
+  const parentOwnRunning = parentFresh
+    ? Math.max(input.thread.runningSubagentCount ?? 0, parentOwnPendingSubagents)
+    : 0;
   const snapshot = input.authoritativeSnapshot;
+  const snapshotKeys =
+    snapshot == null
+      ? undefined
+      : snapshot.childKeys !== undefined
+        ? snapshot.childKeys
+        : snapshot.signature.length > 0
+          ? snapshot.signature.split("|")
+          : snapshot.count === 0
+            ? []
+            : undefined;
+  let removedRememberedKey = false;
+  const remainingRememberedKeys = new Set<string>();
+  if (snapshotKeys !== undefined) {
+    for (const key of snapshotKeys) {
+      if (excludedKeys.has(key)) {
+        removedRememberedKey = true;
+      } else {
+        remainingRememberedKeys.add(key);
+      }
+    }
+  }
   const snapshotParentSignalSignature =
     snapshot?.parentSignalSignature ?? IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE;
+  const snapshotParentWasFresh = !snapshotParentSignalSignature.startsWith("0|");
   const parentHasNoOwnActivity = parentSignalSignature === IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE;
   const snapshotCurrent =
     snapshot != null &&
     snapshot.rawConnectedSignature === rawConnectedSignature &&
     (snapshotParentSignalSignature === parentSignalSignature ||
-      (snapshot.activeCount === 0 && parentHasNoOwnActivity));
+      (snapshotParentWasFresh &&
+        parentFresh &&
+        snapshot.activeCount === 0 &&
+        parentHasNoOwnActivity));
 
-  if (snapshotCurrent) {
+  if (snapshotCurrent && (!removedRememberedKey || snapshot.activeCount === 0)) {
+    const effectiveCount =
+      removedRememberedKey && snapshotKeys !== undefined
+        ? remainingRememberedKeys.size
+        : snapshot.count;
     return {
-      canExpand: snapshot.count > 0,
-      hasActive: snapshot.activeCount > 0,
-      badgeCount: snapshot.count,
+      canExpand: effectiveCount > 0,
+      hasActive: snapshot.activeCount > 0 && effectiveCount > 0,
+      badgeCount: effectiveCount,
     };
   }
 
-  const freshActiveConnected = input.connectedChildren.filter(
+  const visibleConnectedChildren = input.connectedChildren.filter((child) => {
+    if (child.archivedAt !== null || child.deletedAt !== null || child.lineage.sideChat === true) {
+      return false;
+    }
+    const key = scopedThreadKey(scopeThreadRef(child.environmentId, child.id));
+    return !excludedKeys.has(key);
+  });
+  const freshActiveConnected = visibleConnectedChildren.filter(
     (child) =>
       isConnectedDelegatedShellFresh(child, input.connectedEnvironmentIds) &&
       isConnectedDelegatedChildActive(child),
@@ -1931,17 +2074,21 @@ export function resolveParentDelegatedPresentation(input: {
   const runningCount = Math.max(parentOwnRunning, freshActiveConnected);
   const hasActive =
     runningCount > 0 ||
-    (input.connectedChildren.length === 0 && input.thread.remoteWorking === true);
-  const rememberedCount = snapshot?.count ?? 0;
+    (parentFresh && visibleConnectedChildren.length === 0 && input.thread.remoteWorking === true);
+  const knownChildKeys = new Set<string>(remainingRememberedKeys);
+  for (const child of visibleConnectedChildren) {
+    knownChildKeys.add(scopedThreadKey(scopeThreadRef(child.environmentId, child.id)));
+  }
+  const rememberedCount =
+    snapshot != null && snapshotKeys === undefined ? snapshot.count : knownChildKeys.size;
   const canExpand =
-    input.connectedChildren.length > 0 ||
     rememberedCount > 0 ||
     hasActive ||
     (snapshot == null && input.routeHasProjectionSubagents === true);
   return {
     canExpand,
     hasActive,
-    badgeCount: Math.max(rememberedCount, input.connectedChildren.length, runningCount),
+    badgeCount: Math.max(rememberedCount, runningCount),
   };
 }
 
@@ -2024,6 +2171,7 @@ function isPreferredDelegatedProjectionRecord(candidate: Subagent, current: Suba
 
 export function deriveSidebarDelegatedChildren(input: {
   readonly parentRef: ScopedThreadRef;
+  readonly parentFresh?: boolean | undefined;
   readonly projection: Pick<Projection, "runs" | "subagents"> | null | undefined;
   readonly connectedChildren: ReadonlyArray<EnvironmentThreadShell>;
   readonly connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
@@ -2193,8 +2341,9 @@ export function deriveSidebarDelegatedChildren(input: {
     let shellMatchesProjectedRun = false;
 
     const parentEnvironmentFresh =
-      input.connectedEnvironmentIds === undefined ||
-      input.connectedEnvironmentIds.has(input.parentRef.environmentId);
+      input.parentFresh ??
+      (input.connectedEnvironmentIds === undefined ||
+        input.connectedEnvironmentIds.has(input.parentRef.environmentId));
 
     if (projected === null && shell !== null) {
       preferShell = true;
@@ -2319,7 +2468,7 @@ export function deriveSidebarDelegatedChildren(input: {
         shellFresh &&
         shellActive &&
         (projectedActive
-          ? !shellRunsOlderActiveThanFollowUp
+          ? !parentEnvironmentFresh || !shellRunsOlderActiveThanFollowUp
           : !shellActiveMatchesProjectedRun &&
             !shellLatestMatchesProjectedRun &&
             !shellActiveIsKnownPriorRun &&
@@ -2328,7 +2477,8 @@ export function deriveSidebarDelegatedChildren(input: {
       if (shellActiveCanOverride) {
         preferShell = true;
         shellMatchesProjectedRun =
-          shellActiveMatchesProjectedRun || (!hasProjectedRunId && projectedActive);
+          shellActiveMatchesProjectedRun ||
+          (parentEnvironmentFresh && !hasProjectedRunId && projectedActive);
         status = shellStatus;
         if (shellStatus === "pending") {
           startedAt = null;
@@ -2360,7 +2510,7 @@ export function deriveSidebarDelegatedChildren(input: {
             ? DateTime.formatIso(subagent.completedAt)
             : null);
         updatedAt = connected.updatedAt;
-      } else if (!shellFresh && projectedActive) {
+      } else if ((!shellFresh || !parentEnvironmentFresh) && projectedActive) {
         status = "idle";
         startedAt = null;
         completedAt = null;

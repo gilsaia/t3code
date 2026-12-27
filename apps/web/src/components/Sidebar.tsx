@@ -83,6 +83,8 @@ import {
   buildParentDelegatedSignalSignature,
   collectArchivedDelegatedChildKeys,
   indexConnectedDelegatedChildren,
+  isParentDelegatedThreadFresh,
+  mergeExcludedDelegatedScopedKeys,
   partitionProjectionSubagents,
   ratchetKnownDelegatedSnapshots,
   resolveParentDelegatedPresentation,
@@ -175,11 +177,13 @@ import {
   readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
   useDelegatedUnderParent,
+  useHiddenThreadKeys,
   useProjects,
   useServerConfigEnvironmentIds,
   useQuietThreadShells,
   readEnvironmentThreadGroupsEnabled,
 } from "../state/entities";
+import { delegatedEnvironmentShellAuthorityAtom } from "../state/shell";
 import { usePagePanelRef } from "../state/pagePanel";
 import { environmentPresentations } from "../state/presentation";
 import { primaryServerKeybindingsAtom } from "../state/server";
@@ -1297,6 +1301,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const allThreads = useQuietThreadShells(isSearchingThreads);
   const connectedDelegatedByParent = indexConnectedDelegatedChildren(allThreads);
   const archivedDelegatedChildKeys = collectArchivedDelegatedChildKeys(allThreads);
+  const delegatedShellAuthority = useAtomValue(delegatedEnvironmentShellAuthorityAtom);
+  const hiddenThreadKeys = useHiddenThreadKeys();
+  const excludedDelegatedScopedKeys = mergeExcludedDelegatedScopedKeys(
+    archivedDelegatedChildKeys,
+    hiddenThreadKeys,
+    delegatedShellAuthority.removedScopedKeys,
+  );
   const connectedEnvironmentIdSet = new Set(allConnectedEnvironmentIds);
   const [delegatedToggleByKey, setDelegatedToggleByKey] = useState<ReadonlyMap<string, boolean>>(
     () => new Map(),
@@ -2757,6 +2768,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       thread,
       connectedChildren,
       connectedEnvironmentIds: connectedEnvironmentIdSet,
+      excludedScopedKeys: excludedDelegatedScopedKeys,
       authoritativeSnapshot: known,
       routeHasProjectionSubagents:
         threadKey === routeRowThreadKey && routeRowHasProjectionSubagents,
@@ -2769,7 +2781,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       canExpand: presentation.canExpand,
       expanded,
       badgeCount: presentation.badgeCount,
-      parentSignalSignature: expanded ? buildParentDelegatedSignalSignature(thread) : undefined,
+      parentFresh: expanded
+        ? isParentDelegatedThreadFresh(thread, connectedEnvironmentIdSet)
+        : undefined,
+      parentSignalSignature: expanded
+        ? buildParentDelegatedSignalSignature(thread, connectedEnvironmentIdSet)
+        : undefined,
       knownSignature: known?.signature ?? "",
     };
   };
@@ -4378,6 +4395,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           delegatedExpanded={delegatedState.expanded}
                           hasActiveDelegated={delegatedState.hasActive}
                           delegatedBadgeCount={delegatedState.badgeCount}
+                          delegatedParentFresh={delegatedState.parentFresh}
                           delegatedParentSignalSignature={
                             delegatedState.expanded
                               ? delegatedState.parentSignalSignature
@@ -4390,7 +4408,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             delegatedState.expanded ? connectedEnvironmentIdSet : undefined
                           }
                           excludedDelegatedScopedKeys={
-                            delegatedState.expanded ? archivedDelegatedChildKeys : undefined
+                            delegatedState.expanded ? excludedDelegatedScopedKeys : undefined
                           }
                           activeDelegatedThreadKey={
                             delegatedState.expanded ? activeDelegatedThreadKey : null
