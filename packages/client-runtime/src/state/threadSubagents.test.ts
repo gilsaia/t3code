@@ -30,14 +30,12 @@ import {
   makeDelegatedEnvironmentShellAuthoritySelector,
   mergeExcludedDelegatedScopedKeys,
   normalizeExcludedDelegatedKeys,
-  parseSidebarDelegatedToggleEntries,
   ratchetKnownDelegatedSnapshots,
   resolveDelegatedProviderDriver,
   resolveDelegatedTreeSnapshotAuthority,
   resolveParentDelegatedPresentation,
   resolveSubagentPillSegment,
   resolveSubagentStopTarget,
-  serializeSidebarDelegatedToggleEntries,
   updateKnownDelegatedSnapshot,
   updateRenderedDelegatedLayout,
   updateSidebarDelegatedToggleMap,
@@ -2939,7 +2937,7 @@ describe("sidebar cross-machine delegated tree helpers", () => {
     expect(withIdleFolded.canShowFewer).toBe(false);
   });
 
-  it("caps and serializes sidebar delegated toggle overrides in recency order and updates rendered layout token on fold changes", () => {
+  it("caps sidebar delegated toggle overrides in recency order and updates rendered layout token on fold changes", () => {
     let map: ReadonlyMap<string, boolean> = new Map();
     map = updateSidebarDelegatedToggleMap(map, "k1", false, 3);
     map = updateSidebarDelegatedToggleMap(map, "k2", true, 3);
@@ -2947,25 +2945,10 @@ describe("sidebar cross-machine delegated tree helpers", () => {
     // Refreshing k1 moves it to the most-recent tail so k2 is evicted next.
     map = updateSidebarDelegatedToggleMap(map, "k1", true, 3);
     map = updateSidebarDelegatedToggleMap(map, "k4", false, 3);
-    expect(serializeSidebarDelegatedToggleEntries(map, 3)).toEqual([
+    expect([...map.entries()]).toEqual([
       ["k3", false],
       ["k1", true],
       ["k4", false],
-    ]);
-
-    const parsed = parseSidebarDelegatedToggleEntries(
-      [
-        ["k1", false],
-        ["bad", "nope"],
-        ["", true],
-        ["k2", true],
-        ["k3", false],
-      ],
-      2,
-    );
-    expect([...parsed.entries()]).toEqual([
-      ["k2", true],
-      ["k3", false],
     ]);
 
     const foldedLayout = updateRenderedDelegatedLayout(new Map(), "parent", {
