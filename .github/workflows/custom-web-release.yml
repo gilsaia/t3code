@@ -30,6 +30,8 @@ jobs:
           install-args: "--filter @t3tools/web..."
 
       - name: Build @t3tools/web
+        env:
+          T3CODE_WEB_SOURCEMAP: "0"
         run: |
           cd apps/web
           vp build
