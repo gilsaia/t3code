@@ -1629,7 +1629,11 @@ function pruneExcessDelegatedToggleKeys(
   keepStorageKey: string,
   maxEntries: number,
 ): void {
-  const candidates: Array<{ readonly storageKey: string; readonly updatedAt: number }> = [];
+  const candidates: Array<{
+    readonly storageKey: string;
+    readonly updatedAt: number;
+    readonly rawValue: string | null;
+  }> = [];
   let totalPrefixed = 0;
   try {
     const count = storage.length;
@@ -1638,10 +1642,12 @@ function pruneExcessDelegatedToggleKeys(
       if (storageKey === null || !storageKey.startsWith(DELEGATED_TOGGLE_STORAGE_PREFIX)) continue;
       totalPrefixed += 1;
       if (storageKey === keepStorageKey) continue;
-      const parsed = parseDelegatedToggleRecord(storage.getItem(storageKey));
+      const rawValue = storage.getItem(storageKey);
+      const parsed = parseDelegatedToggleRecord(rawValue);
       candidates.push({
         storageKey,
         updatedAt: parsed ? parsed.updatedAt : Number.NEGATIVE_INFINITY,
+        rawValue,
       });
     }
     if (totalPrefixed <= maxEntries) return;
@@ -1651,15 +1657,8 @@ function pruneExcessDelegatedToggleKeys(
     );
     for (const entry of candidates) {
       if (countPrefixedDelegatedToggleKeys(storage) <= maxEntries) break;
-      const latestRaw = storage.getItem(entry.storageKey);
-      if (latestRaw === null) continue;
-      const latest = parseDelegatedToggleRecord(latestRaw);
-      if (
-        latest !== null &&
-        (entry.updatedAt === Number.NEGATIVE_INFINITY || latest.updatedAt > entry.updatedAt)
-      ) {
-        continue;
-      }
+      const liveRaw = storage.getItem(entry.storageKey);
+      if (liveRaw === null || liveRaw !== entry.rawValue) continue;
       storage.removeItem(entry.storageKey);
     }
   } catch {
@@ -1667,16 +1666,16 @@ function pruneExcessDelegatedToggleKeys(
   }
 }
 
-function writePersistedDelegatedToggle(input: {
+export function writePersistedDelegatedToggle(input: {
   readonly parentKey: string;
   readonly expanded: boolean;
   readonly storage?: DelegatedToggleStorage | null | undefined;
   readonly maxEntries?: number | undefined;
   readonly nowMs?: number | undefined;
-}): void {
+}): boolean {
   const cap = Math.max(0, Math.floor(input.maxEntries ?? SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES));
   const target = resolveDelegatedToggleStorage(input.storage);
-  if (!target || cap === 0 || input.parentKey.length === 0) return;
+  if (!target || cap === 0 || input.parentKey.length === 0) return false;
 
   const storageKey = `${DELEGATED_TOGGLE_STORAGE_PREFIX}${input.parentKey}`;
   const updatedAt = resolveDelegatedToggleWriteTimestamp(input.nowMs);
@@ -1684,34 +1683,10 @@ function writePersistedDelegatedToggle(input: {
     target.setItem(storageKey, JSON.stringify({ expanded: input.expanded, updatedAt }));
   } catch {
     // Ignore storage quota / private-mode errors; in-memory state still updates.
-    return;
+    return false;
   }
   pruneExcessDelegatedToggleKeys(target, storageKey, cap);
-}
-
-export function persistDelegatedToggleChange(input: {
-  readonly current: ReadonlyMap<string, boolean>;
-  readonly parentKey: string;
-  readonly expanded: boolean;
-  readonly storage?: DelegatedToggleStorage | null | undefined;
-  readonly maxEntries?: number | undefined;
-  readonly nowMs?: number | undefined;
-}): ReadonlyMap<string, boolean> {
-  const maxEntries = input.maxEntries ?? SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES;
-  const next = updateSidebarDelegatedToggleMap(
-    input.current,
-    input.parentKey,
-    input.expanded,
-    maxEntries,
-  );
-  writePersistedDelegatedToggle({
-    parentKey: input.parentKey,
-    expanded: input.expanded,
-    storage: input.storage,
-    maxEntries,
-    nowMs: input.nowMs,
-  });
-  return next;
+  return true;
 }
 
 export function applyDelegatedToggleStorageEvent(input: {
@@ -1719,21 +1694,33 @@ export function applyDelegatedToggleStorageEvent(input: {
   readonly key: string | null;
   readonly newValue: string | null;
   readonly storage?: DelegatedToggleStorage | null | undefined;
+  readonly unsavedKeys?: ReadonlySet<string> | undefined;
   readonly maxEntries?: number | undefined;
 }): ReadonlyMap<string, boolean> {
   const maxEntries = input.maxEntries ?? SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES;
   const target = resolveDelegatedToggleStorage(input.storage);
   if (input.key === null) {
-    if (target) {
-      return readPersistedDelegatedToggles(target, maxEntries);
+    let next: ReadonlyMap<string, boolean> = target
+      ? readPersistedDelegatedToggles(target, maxEntries)
+      : new Map();
+    if (input.unsavedKeys && input.unsavedKeys.size > 0) {
+      for (const [parentKey, expanded] of input.current) {
+        if (input.unsavedKeys.has(parentKey)) {
+          next = updateSidebarDelegatedToggleMap(next, parentKey, expanded, maxEntries);
+        }
+      }
     }
-    return input.current.size === 0 ? input.current : new Map();
+    if (next.size === 0 && input.current.size === 0) return input.current;
+    return next;
   }
   if (!input.key.startsWith(DELEGATED_TOGGLE_STORAGE_PREFIX)) {
     return input.current;
   }
   const parentKey = input.key.slice(DELEGATED_TOGGLE_STORAGE_PREFIX.length);
   if (parentKey.length === 0) return input.current;
+  if (input.unsavedKeys?.has(parentKey)) {
+    return input.current;
+  }
   let effectiveRaw = input.newValue;
   if (target) {
     try {

@@ -90,6 +90,7 @@ import {
   resolveParentDelegatedPresentation,
   updateKnownDelegatedSnapshot,
   updateRenderedDelegatedLayout,
+  updateSidebarDelegatedToggleMap,
   type AuthoritativeDelegatedSnapshot,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
@@ -234,7 +235,6 @@ import {
   isSidebarNestedLinkClick,
   isTrailingDoubleClick,
   orderItemsByPreferredIds,
-  persistDelegatedToggleChange,
   planSidebarGroupMove,
   planSidebarThreadDrop,
   readPersistedDelegatedToggles,
@@ -251,6 +251,7 @@ import {
   useSnoozeWakeClock,
   threadShortcutContext,
   useThreadJumpHintsVisible,
+  writePersistedDelegatedToggle,
   type SidebarListItem,
   type SidebarSection,
 } from "./Sidebar.logic";
@@ -1319,6 +1320,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const [delegatedToggleByKey, setDelegatedToggleByKey] = useState<ReadonlyMap<string, boolean>>(
     () => readPersistedDelegatedToggles(),
   );
+  const unsavedDelegatedToggleKeysRef = useRef<Set<string>>(new Set());
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs per-parent delegated collapse overrides updated in other browser tabs
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
@@ -1328,6 +1330,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           current,
           key: event.key,
           newValue: event.newValue,
+          unsavedKeys: unsavedDelegatedToggleKeysRef.current,
         }),
       );
     };
@@ -1344,12 +1347,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   >(() => new Map());
   const handleToggleDelegated = useStableCallback(
     (parentKey: string, currentlyExpanded: boolean) => {
-      const next = persistDelegatedToggleChange({
-        current: delegatedToggleByKey,
+      const nextExpanded = !currentlyExpanded;
+      const persisted = writePersistedDelegatedToggle({
         parentKey,
-        expanded: !currentlyExpanded,
+        expanded: nextExpanded,
       });
-      setDelegatedToggleByKey(next);
+      if (persisted) {
+        unsavedDelegatedToggleKeysRef.current.delete(parentKey);
+      } else {
+        unsavedDelegatedToggleKeysRef.current.add(parentKey);
+      }
+      setDelegatedToggleByKey((current) =>
+        updateSidebarDelegatedToggleMap(current, parentKey, nextExpanded),
+      );
     },
   );
   const handleDelegatedLayoutChange = useStableCallback(
