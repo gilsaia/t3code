@@ -4,6 +4,11 @@ import {
   resolveThreadWorkingStartedAt,
 } from "@t3tools/client-runtime/state/models";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
+import {
+  parseSidebarDelegatedToggleEntries,
+  serializeSidebarDelegatedToggleEntries,
+  SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES,
+} from "@t3tools/client-runtime/state/thread-subagents";
 import { type ThreadListSection } from "@t3tools/client-runtime/state/thread-list";
 import {
   hasUnseenCompletion,
@@ -1507,4 +1512,50 @@ export function sortScopedProjectsForSidebar<
       left.environmentId.localeCompare(right.environmentId) ||
       left.id.localeCompare(right.id),
   );
+}
+
+export const DELEGATED_TOGGLE_STORAGE_KEY = "t3code:sidebar:delegated-toggles";
+
+function resolveDelegatedToggleStorage(
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+): Pick<Storage, "getItem" | "setItem"> | null {
+  if (storage !== undefined) return storage;
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function readPersistedDelegatedToggles(
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+  maxEntries = SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES,
+): ReadonlyMap<string, boolean> {
+  const target = resolveDelegatedToggleStorage(storage);
+  if (!target) return new Map();
+  try {
+    const raw = target.getItem(DELEGATED_TOGGLE_STORAGE_KEY);
+    if (raw === null) return new Map();
+    return parseSidebarDelegatedToggleEntries(JSON.parse(raw), maxEntries);
+  } catch {
+    return new Map();
+  }
+}
+
+export function writePersistedDelegatedToggles(
+  map: ReadonlyMap<string, boolean>,
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+  maxEntries = SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES,
+): void {
+  const target = resolveDelegatedToggleStorage(storage);
+  if (!target) return;
+  try {
+    target.setItem(
+      DELEGATED_TOGGLE_STORAGE_KEY,
+      JSON.stringify(serializeSidebarDelegatedToggleEntries(map, maxEntries)),
+    );
+  } catch {
+    // Ignore storage quota / private-mode errors; in-memory state still updates.
+  }
 }

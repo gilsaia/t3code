@@ -22,6 +22,7 @@ import {
   deriveSidebarDelegatedChildren,
   deriveThreadSubagentsOverview,
   deriveThreadTurnSubagents,
+  foldSidebarDelegatedChildren,
   formatDelegatedProviderModelLabel,
   hasActiveDelegatedChildren,
   hasAnyThreadSubagents,
@@ -29,15 +30,19 @@ import {
   makeDelegatedEnvironmentShellAuthoritySelector,
   mergeExcludedDelegatedScopedKeys,
   normalizeExcludedDelegatedKeys,
+  parseSidebarDelegatedToggleEntries,
   ratchetKnownDelegatedSnapshots,
   resolveDelegatedProviderDriver,
   resolveDelegatedTreeSnapshotAuthority,
   resolveParentDelegatedPresentation,
   resolveSubagentPillSegment,
   resolveSubagentStopTarget,
+  serializeSidebarDelegatedToggleEntries,
   updateKnownDelegatedSnapshot,
   updateRenderedDelegatedLayout,
+  updateSidebarDelegatedToggleMap,
   type AuthoritativeDelegatedSnapshot,
+  type SidebarDelegatedChildRow,
 } from "./threadSubagents.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
@@ -2799,5 +2804,140 @@ describe("sidebar cross-machine delegated tree helpers", () => {
       hasActive: false,
       badgeCount: 1,
     });
+  });
+
+  it("folds older completed delegated rows beyond 3 while keeping active and open route rows", () => {
+    const envId = EnvironmentId.make("env-local");
+    const makeRow = (
+      id: string,
+      opts: {
+        active?: boolean;
+        statusTone?: SidebarDelegatedChildRow["statusTone"];
+        sortTimeMs: number;
+        completedAt?: string | null;
+      },
+    ): SidebarDelegatedChildRow => {
+      const threadId = ThreadId.make(id);
+      const active = opts.active ?? false;
+      return {
+        key: scopedThreadKey(scopeThreadRef(envId, threadId)),
+        environmentId: envId,
+        threadId,
+        isRemote: false,
+        environmentLabel: "Local",
+        title: id,
+        providerInstanceId: null,
+        modelSlug: null,
+        status: active ? "running" : "completed",
+        statusTone: opts.statusTone ?? (active ? "working" : "done"),
+        active,
+        startedAt: null,
+        completedAt: opts.completedAt ?? null,
+        updatedAt: opts.completedAt ?? null,
+        sortTimeMs: opts.sortTimeMs,
+        remoteChild: null,
+        subagentId: null,
+      };
+    };
+
+    const rows = [
+      makeRow("c1", { sortTimeMs: 1, completedAt: "2026-06-01T00:01:00.000Z" }),
+      makeRow("a1", { active: true, sortTimeMs: 2 }),
+      makeRow("c2", { sortTimeMs: 3, completedAt: "2026-06-01T00:02:00.000Z" }),
+      makeRow("c3", { sortTimeMs: 4, completedAt: "2026-06-01T00:03:00.000Z" }),
+      makeRow("w1", { active: true, statusTone: "waiting", sortTimeMs: 5 }),
+      makeRow("c4", { sortTimeMs: 6, completedAt: "2026-06-01T00:04:00.000Z" }),
+      makeRow("c5", { sortTimeMs: 7, completedAt: "2026-06-01T00:05:00.000Z" }),
+    ];
+
+    const folded = foldSidebarDelegatedChildren({ rows, showAllCompleted: false });
+    expect(folded.visibleRows.map((row) => row.title)).toEqual(["a1", "c3", "w1", "c4", "c5"]);
+    expect(folded.hiddenCompletedCount).toBe(2);
+    expect(folded.canShowFewer).toBe(false);
+
+    const expanded = foldSidebarDelegatedChildren({ rows, showAllCompleted: true });
+    expect(expanded.visibleRows.map((row) => row.title)).toEqual([
+      "c1",
+      "a1",
+      "c2",
+      "c3",
+      "w1",
+      "c4",
+      "c5",
+    ]);
+    expect(expanded.hiddenCompletedCount).toBe(0);
+    expect(expanded.canShowFewer).toBe(true);
+
+    // An older completed child that is currently open in the route stays visible.
+    const withActiveOlder = foldSidebarDelegatedChildren({
+      rows,
+      showAllCompleted: false,
+      activeThreadKey: rows[0]!.key,
+    });
+    expect(withActiveOlder.visibleRows.map((row) => row.title)).toEqual([
+      "c1",
+      "a1",
+      "c3",
+      "w1",
+      "c4",
+      "c5",
+    ]);
+    expect(withActiveOlder.hiddenCompletedCount).toBe(1);
+    expect(withActiveOlder.canShowFewer).toBe(false);
+
+    // At most 3 completed rows never fold.
+    const threeCompleted = rows.filter((row) => row.title !== "c1" && row.title !== "c2");
+    const unfolded = foldSidebarDelegatedChildren({
+      rows: threeCompleted,
+      showAllCompleted: false,
+    });
+    expect(unfolded.visibleRows).toBe(threeCompleted);
+    expect(unfolded.hiddenCompletedCount).toBe(0);
+    expect(unfolded.canShowFewer).toBe(false);
+  });
+
+  it("caps and serializes sidebar delegated toggle overrides in recency order and updates rendered layout token on fold changes", () => {
+    let map: ReadonlyMap<string, boolean> = new Map();
+    map = updateSidebarDelegatedToggleMap(map, "k1", false, 3);
+    map = updateSidebarDelegatedToggleMap(map, "k2", true, 3);
+    map = updateSidebarDelegatedToggleMap(map, "k3", false, 3);
+    // Refreshing k1 moves it to the most-recent tail so k2 is evicted next.
+    map = updateSidebarDelegatedToggleMap(map, "k1", true, 3);
+    map = updateSidebarDelegatedToggleMap(map, "k4", false, 3);
+    expect(serializeSidebarDelegatedToggleEntries(map, 3)).toEqual([
+      ["k3", false],
+      ["k1", true],
+      ["k4", false],
+    ]);
+
+    const parsed = parseSidebarDelegatedToggleEntries(
+      [
+        ["k1", false],
+        ["bad", "nope"],
+        ["", true],
+        ["k2", true],
+        ["k3", false],
+      ],
+      2,
+    );
+    expect([...parsed.entries()]).toEqual([
+      ["k2", true],
+      ["k3", false],
+    ]);
+
+    const foldedLayout = updateRenderedDelegatedLayout(new Map(), "parent", {
+      count: 5,
+      signature: "c1|c2|c3|c4|c5",
+      renderedSignature: "c3|c4|c5:2:0",
+      loading: false,
+    });
+    const expandedLayout = updateRenderedDelegatedLayout(foldedLayout, "parent", {
+      count: 5,
+      signature: "c1|c2|c3|c4|c5",
+      renderedSignature: "c1|c2|c3|c4|c5:0:1",
+      loading: false,
+    });
+    expect(expandedLayout).not.toBe(foldedLayout);
+    expect(expandedLayout.get("parent")).not.toBe(foldedLayout.get("parent"));
   });
 });

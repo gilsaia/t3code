@@ -4,6 +4,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 import {
   buildConnectedDelegatedSignature,
   deriveSidebarDelegatedChildren,
+  foldSidebarDelegatedChildren,
   formatDelegatedProviderModelLabel,
   mergeExcludedDelegatedScopedKeys,
   resolveDelegatedTreeSnapshotAuthority,
@@ -15,8 +16,10 @@ import {
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentMachineKind, ScopedThreadRef } from "@t3tools/contracts/environment";
 import { T, useGT, useMessages } from "gt-react";
+import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import {
   useLayoutEffect,
+  useState,
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -94,6 +97,7 @@ export interface SidebarDelegatedTreeProps {
   >;
   readonly onOpenLocalThread: (threadRef: ScopedThreadRef) => void;
   readonly onBeforeNavigate?: (() => void) | undefined;
+  readonly onCollapse?: (() => void) | undefined;
   readonly onDelegatedLayoutChange?:
     | ((parentKey: string, snapshot: SidebarDelegatedLayoutSnapshot | null) => void)
     | undefined;
@@ -290,8 +294,10 @@ function SidebarDelegatedChildItem(props: {
  * and never subscribes for collapsed sidebar rows.
  */
 export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
+  const gt = useGT();
   const messages = useMessages();
   const { parentRef, parentKey, parentSignalSignature, onDelegatedLayoutChange } = props;
+  const [showAllCompleted, setShowAllCompleted] = useState(false);
   const projection = useAtomValue(environmentThreadDetails.subagentsSourceAtom(parentRef));
   const detailStatus = useAtomValue(environmentThreadDetails.statusAtom(parentRef));
   const detailSynchronized = useAtomValue(environmentThreadDetails.synchronizedAtom(parentRef));
@@ -316,7 +322,13 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
     environmentLabelById: props.environmentLabelById,
     resolve: messages,
   });
+  const { visibleRows, hiddenCompletedCount, canShowFewer } = foldSidebarDelegatedChildren({
+    rows,
+    showAllCompleted,
+    activeThreadKey: props.activeThreadKey,
+  });
   const rowSignature = rows.map((row) => row.key).join("|");
+  const visibleSignature = `${visibleRows.map((row) => row.key).join("|")}:${hiddenCompletedCount}:${canShowFewer ? 1 : 0}`;
   const rawConnectedSignature = buildConnectedDelegatedSignature(
     props.connectedChildren,
     props.connectedEnvironmentIds,
@@ -332,12 +344,13 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
     projection,
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the parent sidebar list to refresh layout measurements and shift guard on placeholder/hydrated transitions and row changes
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the parent sidebar list to refresh layout measurements and shift guard on placeholder/hydrated transitions, row changes, and fold toggles
   useLayoutEffect(() => {
     onDelegatedLayoutChange?.(parentKey, {
       count: rows.length,
       activeCount,
       signature: rowSignature,
+      renderedSignature: visibleSignature,
       childKeys: rowSignature.length > 0 ? rowSignature.split("|") : [],
       rawConnectedSignature,
       parentSignalSignature,
@@ -354,6 +367,7 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
     rawConnectedSignature,
     rowSignature,
     rows.length,
+    visibleSignature,
   ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears rendered layout state on unmount without erasing remembered disclosure counts
@@ -362,6 +376,31 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
       onDelegatedLayoutChange?.(parentKey, null);
     };
   }, [onDelegatedLayoutChange, parentKey]);
+
+  const headerLabel =
+    rows.length > 0
+      ? activeCount > 0 && activeCount < rows.length
+        ? gt`Delegated agents (${{ active: activeCount }}/${{ total: rows.length }})`
+        : gt`Delegated agents (${{ count: rows.length }})`
+      : gt`Delegated agents`;
+  const collapseLabel = gt({ context: "verb, collapses delegated agent list" })`Collapse`;
+  const collapseAriaLabel = gt`Collapse delegated agents`;
+  const showOlderLabel = gt`Show ${{ count: hiddenCompletedCount }} older`;
+  const showFewerLabel = gt({
+    context: "verb, hides older completed delegated agents",
+  })`Show fewer`;
+
+  const handleCollapse = (event: ReactMouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    props.onCollapse?.();
+  };
+
+  const handleToggleOlderCompleted = (event: ReactMouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setShowAllCompleted((current) => !current);
+  };
 
   return (
     <div
@@ -374,8 +413,36 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
       onContextMenu={stopPointerOrMousePropagation}
       className="mt-0.5 flex flex-col gap-0.5 ps-2 pe-0.5 pb-1"
     >
-      {rows.length > 0 ? (
-        rows.map((row, index) => {
+      {props.onCollapse ? (
+        <button
+          type="button"
+          data-testid="sidebar-delegated-collapse-bar"
+          aria-label={collapseAriaLabel}
+          onPointerDown={stopPointerOrMousePropagation}
+          onClick={handleCollapse}
+          onDoubleClick={stopPointerOrMousePropagation}
+          onDragStart={stopPointerOrMousePropagation}
+          onContextMenu={stopPointerOrMousePropagation}
+          onKeyDown={stopChildKeyDownPropagation}
+          className="group/delegated-header flex w-full cursor-pointer items-center justify-between gap-1.5 rounded-md px-1.5 py-1 text-left text-2xs font-medium text-secondary-label outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <span className="flex min-w-0 items-center gap-1">
+            <ChevronDownIcon
+              aria-hidden
+              className={cn(
+                "size-3 shrink-0",
+                activeCount > 0 ? "text-info-foreground" : "text-secondary-label",
+              )}
+            />
+            <span className="min-w-0 truncate">{headerLabel}</span>
+          </span>
+          <span className="shrink-0 rounded border border-sidebar-border/70 bg-sidebar-row-hover/50 px-1.5 py-px text-3xs font-medium text-secondary-label transition-colors group-hover/delegated-header:border-sidebar-border group-hover/delegated-header:bg-sidebar-row-hover group-hover/delegated-header:text-sidebar-foreground">
+            {collapseLabel}
+          </span>
+        </button>
+      ) : null}
+      {visibleRows.length > 0 ? (
+        visibleRows.map((row, index) => {
           const childScopedKey =
             row.threadId === null
               ? null
@@ -395,7 +462,7 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
               parentRef={parentRef}
               parentKey={parentKey}
               row={row}
-              isLast={index === rows.length - 1}
+              isLast={index === visibleRows.length - 1}
               isActive={childScopedKey !== null && childScopedKey === props.activeThreadKey}
               environmentMachine={environmentMachine}
               providerEntry={providerEntry}
@@ -413,6 +480,33 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
           <T>No delegated agents</T>
         </div>
       )}
+      {hiddenCompletedCount > 0 || canShowFewer ? (
+        <div className="ps-3.5 pt-0.5">
+          <button
+            type="button"
+            data-testid="sidebar-delegated-fold-toggle"
+            onPointerDown={stopPointerOrMousePropagation}
+            onClick={handleToggleOlderCompleted}
+            onDoubleClick={stopPointerOrMousePropagation}
+            onDragStart={stopPointerOrMousePropagation}
+            onContextMenu={stopPointerOrMousePropagation}
+            onKeyDown={stopChildKeyDownPropagation}
+            className="flex w-full cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-left text-2xs font-medium text-secondary-label outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            {hiddenCompletedCount > 0 ? (
+              <>
+                <ChevronDownIcon aria-hidden className="size-3 shrink-0" />
+                <span className="truncate">{showOlderLabel}</span>
+              </>
+            ) : (
+              <>
+                <ChevronUpIcon aria-hidden className="size-3 shrink-0" />
+                <span className="truncate">{showFewerLabel}</span>
+              </>
+            )}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

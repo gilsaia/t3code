@@ -13,6 +13,8 @@ import {
   shouldRecedeThreadListRow,
 } from "@t3tools/client-runtime/state/thread-status";
 import {
+  DELEGATED_TOGGLE_STORAGE_KEY,
+  readPersistedDelegatedToggles,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
   deleteSelectedThreadEntries,
@@ -34,6 +36,7 @@ import {
   resolveSidebarDropVerb,
   groupSidebarThreadsByProject,
   withoutRemovedCheckout,
+  writePersistedDelegatedToggles,
 } from "./Sidebar.logic";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
@@ -1096,5 +1099,48 @@ describe("applySidebarThreadDrop", () => {
         (thread) => thread.id,
       ),
     ).toEqual(["b1", "a2"]);
+  });
+});
+
+describe("persisted delegated toggle state", () => {
+  it("round-trips toggle overrides with a cap and ignores corrupt or throwing storage", () => {
+    const store = new Map<string, string>();
+    const memoryStorage: Pick<Storage, "getItem" | "setItem"> = {
+      getItem: (key) => store.get(key) ?? null,
+      setItem: (key, value) => {
+        store.set(key, value);
+      },
+    };
+
+    writePersistedDelegatedToggles(
+      new Map([
+        ["env:t1", false],
+        ["env:t2", true],
+        ["env:t3", false],
+      ]),
+      memoryStorage,
+      2,
+    );
+    expect([...readPersistedDelegatedToggles(memoryStorage, 2).entries()]).toEqual([
+      ["env:t2", true],
+      ["env:t3", false],
+    ]);
+
+    store.set(DELEGATED_TOGGLE_STORAGE_KEY, "{not-valid-json");
+    expect(readPersistedDelegatedToggles(memoryStorage).size).toBe(0);
+
+    const throwingStorage: Pick<Storage, "getItem" | "setItem"> = {
+      getItem: () => {
+        throw new Error("storage blocked");
+      },
+      setItem: () => {
+        throw new Error("quota exceeded");
+      },
+    };
+    expect(readPersistedDelegatedToggles(throwingStorage).size).toBe(0);
+    expect(() =>
+      writePersistedDelegatedToggles(new Map([["env:t1", false]]), throwingStorage),
+    ).not.toThrow();
+    expect(readPersistedDelegatedToggles(null).size).toBe(0);
   });
 });

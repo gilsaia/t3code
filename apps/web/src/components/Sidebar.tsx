@@ -90,6 +90,7 @@ import {
   resolveParentDelegatedPresentation,
   updateKnownDelegatedSnapshot,
   updateRenderedDelegatedLayout,
+  updateSidebarDelegatedToggleMap,
   type AuthoritativeDelegatedSnapshot,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
@@ -234,6 +235,7 @@ import {
   orderItemsByPreferredIds,
   planSidebarGroupMove,
   planSidebarThreadDrop,
+  readPersistedDelegatedToggles,
   resolveAdjacentThreadId,
   resolveSidebarSweepKeys,
   resolveSidebarDropTarget,
@@ -247,6 +249,7 @@ import {
   useSnoozeWakeClock,
   threadShortcutContext,
   useThreadJumpHintsVisible,
+  writePersistedDelegatedToggles,
   type SidebarListItem,
   type SidebarSection,
 } from "./Sidebar.logic";
@@ -1313,7 +1316,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   const connectedEnvironmentIdSet = new Set(allConnectedEnvironmentIds);
   const [delegatedToggleByKey, setDelegatedToggleByKey] = useState<ReadonlyMap<string, boolean>>(
-    () => new Map(),
+    () => readPersistedDelegatedToggles(),
   );
   const [knownDelegatedByKey, setKnownDelegatedByKey] = useState<
     ReadonlyMap<string, AuthoritativeDelegatedSnapshot>
@@ -1324,8 +1327,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const handleToggleDelegated = useStableCallback(
     (parentKey: string, currentlyExpanded: boolean) => {
       setDelegatedToggleByKey((current) => {
-        const next = new Map(current);
-        next.set(parentKey, !currentlyExpanded);
+        const next = updateSidebarDelegatedToggleMap(current, parentKey, !currentlyExpanded);
+        writePersistedDelegatedToggles(next);
         return next;
       });
     },

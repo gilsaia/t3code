@@ -1943,6 +1943,8 @@ export interface AuthoritativeDelegatedSnapshot {
 export interface DelegatedLayoutSnapshotUpdate extends AuthoritativeDelegatedSnapshot {
   readonly loading: boolean;
   readonly authoritative: boolean;
+  /** Visible-row layout signature when folding hides older completed rows without changing authoritative count. */
+  readonly renderedSignature?: string | undefined;
 }
 
 function stringArraysEqual(
@@ -1960,7 +1962,10 @@ function stringArraysEqual(
 export function updateRenderedDelegatedLayout(
   current: ReadonlyMap<string, string>,
   parentKey: string,
-  snapshot: Pick<DelegatedLayoutSnapshotUpdate, "count" | "signature" | "loading"> | null,
+  snapshot: Pick<
+    DelegatedLayoutSnapshotUpdate,
+    "count" | "signature" | "loading" | "renderedSignature"
+  > | null,
 ): ReadonlyMap<string, string> {
   if (snapshot === null) {
     if (!current.has(parentKey)) return current;
@@ -1968,7 +1973,11 @@ export function updateRenderedDelegatedLayout(
     next.delete(parentKey);
     return next;
   }
-  const token = snapshot.loading ? "loading" : `ready:${snapshot.count}:${snapshot.signature}`;
+  const token = snapshot.loading
+    ? "loading"
+    : snapshot.renderedSignature !== undefined
+      ? `ready:${snapshot.count}:${snapshot.signature}:${snapshot.renderedSignature}`
+      : `ready:${snapshot.count}:${snapshot.signature}`;
   if (current.get(parentKey) === token) return current;
   const next = new Map(current);
   next.set(parentKey, token);
@@ -2731,4 +2740,167 @@ export function deriveSidebarDelegatedChildren(input: {
     if (left.sortTimeMs !== right.sortTimeMs) return left.sortTimeMs - right.sortTimeMs;
     return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
   });
+}
+
+export const SIDEBAR_DELEGATED_TERMINAL_PREVIEW_COUNT = 3;
+export const SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES = 200;
+
+export interface FoldedSidebarDelegatedChildren {
+  readonly visibleRows: ReadonlyArray<SidebarDelegatedChildRow>;
+  readonly hiddenCompletedCount: number;
+  readonly canShowFewer: boolean;
+}
+
+function terminalRecencyMs(row: SidebarDelegatedChildRow): number {
+  return Math.max(parseIsoEpochMs(row.completedAt), parseIsoEpochMs(row.updatedAt), row.sortTimeMs);
+}
+
+function rowMatchesActiveThreadKey(
+  row: SidebarDelegatedChildRow,
+  activeThreadKey: string | null | undefined,
+): boolean {
+  if (!activeThreadKey) return false;
+  if (row.key === activeThreadKey) return true;
+  return (
+    row.threadId !== null &&
+    scopedThreadKey(scopeThreadRef(row.environmentId, row.threadId)) === activeThreadKey
+  );
+}
+
+/**
+ * Keeps all active (`working`/`waiting`) rows plus the latest `maxVisibleCompleted` terminal rows
+ * (and any terminal row currently open in the route) while preserving chronological row order.
+ */
+export function foldSidebarDelegatedChildren(input: {
+  readonly rows: ReadonlyArray<SidebarDelegatedChildRow>;
+  readonly showAllCompleted: boolean;
+  readonly activeThreadKey?: string | null | undefined;
+  readonly maxVisibleCompleted?: number | undefined;
+}): FoldedSidebarDelegatedChildren {
+  const limit = Math.max(0, input.maxVisibleCompleted ?? SIDEBAR_DELEGATED_TERMINAL_PREVIEW_COUNT);
+  const terminalIndexed: Array<{ readonly row: SidebarDelegatedChildRow; readonly index: number }> =
+    [];
+  for (let index = 0; index < input.rows.length; index += 1) {
+    const row = input.rows[index]!;
+    if (!row.active) terminalIndexed.push({ row, index });
+  }
+  if (terminalIndexed.length <= limit) {
+    return {
+      visibleRows: input.rows,
+      hiddenCompletedCount: 0,
+      canShowFewer: false,
+    };
+  }
+
+  const latestTerminalIndices = new Set(
+    copySorted(terminalIndexed, (left, right) => {
+      const recencyDiff = terminalRecencyMs(right.row) - terminalRecencyMs(left.row);
+      if (recencyDiff !== 0) return recencyDiff;
+      return right.index - left.index;
+    })
+      .slice(0, limit)
+      .map((entry) => entry.index),
+  );
+
+  const foldedVisible: SidebarDelegatedChildRow[] = [];
+  for (let index = 0; index < input.rows.length; index += 1) {
+    const row = input.rows[index]!;
+    if (
+      row.active ||
+      latestTerminalIndices.has(index) ||
+      rowMatchesActiveThreadKey(row, input.activeThreadKey)
+    ) {
+      foldedVisible.push(row);
+    }
+  }
+  const foldableCount = input.rows.length - foldedVisible.length;
+  if (foldableCount === 0) {
+    return {
+      visibleRows: input.rows,
+      hiddenCompletedCount: 0,
+      canShowFewer: false,
+    };
+  }
+  if (input.showAllCompleted) {
+    return {
+      visibleRows: input.rows,
+      hiddenCompletedCount: 0,
+      canShowFewer: true,
+    };
+  }
+  return {
+    visibleRows: foldedVisible,
+    hiddenCompletedCount: foldableCount,
+    canShowFewer: false,
+  };
+}
+
+export function updateSidebarDelegatedToggleMap(
+  current: ReadonlyMap<string, boolean>,
+  parentKey: string,
+  expanded: boolean,
+  maxEntries = SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES,
+): ReadonlyMap<string, boolean> {
+  const cap = Math.max(0, Math.floor(maxEntries));
+  if (cap === 0) return current.size === 0 ? current : new Map();
+  const next = new Map(current);
+  // Re-insert so the most recently toggled parent stays at the tail when evicting old entries.
+  next.delete(parentKey);
+  next.set(parentKey, expanded);
+  while (next.size > cap) {
+    const oldest = next.keys().next();
+    if (oldest.done) break;
+    next.delete(oldest.value);
+  }
+  return next;
+}
+
+export function parseSidebarDelegatedToggleEntries(
+  raw: unknown,
+  maxEntries = SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES,
+): ReadonlyMap<string, boolean> {
+  const cap = Math.max(0, Math.floor(maxEntries));
+  const result = new Map<string, boolean>();
+  if (cap === 0 || raw === null || raw === undefined) return result;
+
+  const entries: Array<readonly [string, boolean]> = [];
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (
+        Array.isArray(entry) &&
+        entry.length === 2 &&
+        typeof entry[0] === "string" &&
+        entry[0].length > 0 &&
+        typeof entry[1] === "boolean"
+      ) {
+        entries.push([entry[0], entry[1]]);
+      }
+    }
+  } else if (typeof raw === "object") {
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (key.length > 0 && typeof value === "boolean") {
+        entries.push([key, value]);
+      }
+    }
+  }
+
+  for (const [key, value] of entries) {
+    result.delete(key);
+    result.set(key, value);
+    if (result.size > cap) {
+      const oldest = result.keys().next();
+      if (!oldest.done) result.delete(oldest.value);
+    }
+  }
+  return result;
+}
+
+export function serializeSidebarDelegatedToggleEntries(
+  map: ReadonlyMap<string, boolean>,
+  maxEntries = SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES,
+): ReadonlyArray<readonly [string, boolean]> {
+  const cap = Math.max(0, Math.floor(maxEntries));
+  if (cap === 0 || map.size === 0) return [];
+  const entries = [...map.entries()];
+  return entries.length > cap ? entries.slice(entries.length - cap) : entries;
 }
