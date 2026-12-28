@@ -2812,6 +2812,7 @@ describe("sidebar cross-machine delegated tree helpers", () => {
       id: string,
       opts: {
         active?: boolean;
+        status?: SidebarDelegatedChildRow["status"];
         statusTone?: SidebarDelegatedChildRow["statusTone"];
         sortTimeMs: number;
         completedAt?: string | null;
@@ -2828,7 +2829,7 @@ describe("sidebar cross-machine delegated tree helpers", () => {
         title: id,
         providerInstanceId: null,
         modelSlug: null,
-        status: active ? "running" : "completed",
+        status: opts.status ?? (active ? "running" : "completed"),
         statusTone: opts.statusTone ?? (active ? "working" : "done"),
         active,
         startedAt: null,
@@ -2894,6 +2895,48 @@ describe("sidebar cross-machine delegated tree helpers", () => {
     expect(unfolded.visibleRows).toBe(threeCompleted);
     expect(unfolded.hiddenCompletedCount).toBe(0);
     expect(unfolded.canShowFewer).toBe(false);
+
+    // Non-terminal disconnected `idle` children are never folded even when 3+ completed rows exist.
+    const idleAndThreeCompleted = [
+      makeRow("idle-old", {
+        active: false,
+        status: "idle",
+        statusTone: "stopped",
+        sortTimeMs: 0,
+      }),
+      makeRow("done-1", { sortTimeMs: 1, completedAt: "2026-06-01T00:01:00.000Z" }),
+      makeRow("done-2", { sortTimeMs: 2, completedAt: "2026-06-01T00:02:00.000Z" }),
+      makeRow("done-3", { sortTimeMs: 3, completedAt: "2026-06-01T00:03:00.000Z" }),
+    ];
+    const withIdle = foldSidebarDelegatedChildren({
+      rows: idleAndThreeCompleted,
+      showAllCompleted: false,
+    });
+    expect(withIdle.visibleRows.map((row) => row.title)).toEqual([
+      "idle-old",
+      "done-1",
+      "done-2",
+      "done-3",
+    ]);
+    expect(withIdle.hiddenCompletedCount).toBe(0);
+    expect(withIdle.canShowFewer).toBe(false);
+
+    const idleAndFourCompleted = [
+      ...idleAndThreeCompleted,
+      makeRow("done-4", { sortTimeMs: 4, completedAt: "2026-06-01T00:04:00.000Z" }),
+    ];
+    const withIdleFolded = foldSidebarDelegatedChildren({
+      rows: idleAndFourCompleted,
+      showAllCompleted: false,
+    });
+    expect(withIdleFolded.visibleRows.map((row) => row.title)).toEqual([
+      "idle-old",
+      "done-2",
+      "done-3",
+      "done-4",
+    ]);
+    expect(withIdleFolded.hiddenCompletedCount).toBe(1);
+    expect(withIdleFolded.canShowFewer).toBe(false);
   });
 
   it("caps and serializes sidebar delegated toggle overrides in recency order and updates rendered layout token on fold changes", () => {

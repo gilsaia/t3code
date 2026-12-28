@@ -2768,7 +2768,7 @@ function rowMatchesActiveThreadKey(
 }
 
 /**
- * Keeps all active (`working`/`waiting`) rows plus the latest `maxVisibleCompleted` terminal rows
+ * Keeps all non-terminal (active and idle) rows plus the latest `maxVisibleCompleted` terminal rows
  * (and any terminal row currently open in the route) while preserving chronological row order.
  */
 export function foldSidebarDelegatedChildren(input: {
@@ -2782,7 +2782,7 @@ export function foldSidebarDelegatedChildren(input: {
     [];
   for (let index = 0; index < input.rows.length; index += 1) {
     const row = input.rows[index]!;
-    if (!row.active) terminalIndexed.push({ row, index });
+    if (isTerminalSubagentStatus(row.status)) terminalIndexed.push({ row, index });
   }
   if (terminalIndexed.length <= limit) {
     return {
@@ -2806,7 +2806,7 @@ export function foldSidebarDelegatedChildren(input: {
   for (let index = 0; index < input.rows.length; index += 1) {
     const row = input.rows[index]!;
     if (
-      row.active ||
+      !isTerminalSubagentStatus(row.status) ||
       latestTerminalIndices.has(index) ||
       rowMatchesActiveThreadKey(row, input.activeThreadKey)
     ) {

@@ -417,6 +417,7 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
         <button
           type="button"
           data-testid="sidebar-delegated-collapse-bar"
+          data-sidebar-action-for={parentKey}
           aria-label={collapseAriaLabel}
           onPointerDown={stopPointerOrMousePropagation}
           onClick={handleCollapse}
@@ -485,6 +486,8 @@ export function SidebarDelegatedTree(props: SidebarDelegatedTreeProps) {
           <button
             type="button"
             data-testid="sidebar-delegated-fold-toggle"
+            data-sidebar-action-for={parentKey}
+            aria-expanded={showAllCompleted}
             onPointerDown={stopPointerOrMousePropagation}
             onClick={handleToggleOlderCompleted}
             onDoubleClick={stopPointerOrMousePropagation}

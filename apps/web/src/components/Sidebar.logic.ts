@@ -8,6 +8,7 @@ import {
   parseSidebarDelegatedToggleEntries,
   serializeSidebarDelegatedToggleEntries,
   SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES,
+  updateSidebarDelegatedToggleMap,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { type ThreadListSection } from "@t3tools/client-runtime/state/thread-list";
 import {
@@ -1558,4 +1559,29 @@ export function writePersistedDelegatedToggles(
   } catch {
     // Ignore storage quota / private-mode errors; in-memory state still updates.
   }
+}
+
+export function persistDelegatedToggleChange(input: {
+  readonly current: ReadonlyMap<string, boolean>;
+  readonly parentKey: string;
+  readonly expanded: boolean;
+  readonly storage?: Pick<Storage, "getItem" | "setItem"> | null;
+  readonly maxEntries?: number | undefined;
+}): ReadonlyMap<string, boolean> {
+  const maxEntries = input.maxEntries ?? SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES;
+  const target = resolveDelegatedToggleStorage(input.storage);
+  let base = input.current;
+  if (target) {
+    try {
+      const raw = target.getItem(DELEGATED_TOGGLE_STORAGE_KEY);
+      if (raw !== null) {
+        base = parseSidebarDelegatedToggleEntries(JSON.parse(raw), maxEntries);
+      }
+    } catch {
+      // Storage read/parse failed; fall back to current in-memory state.
+    }
+  }
+  const next = updateSidebarDelegatedToggleMap(base, input.parentKey, input.expanded, maxEntries);
+  writePersistedDelegatedToggles(next, target, maxEntries);
+  return next;
 }

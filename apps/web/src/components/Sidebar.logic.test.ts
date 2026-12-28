@@ -14,6 +14,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-status";
 import {
   DELEGATED_TOGGLE_STORAGE_KEY,
+  persistDelegatedToggleChange,
   readPersistedDelegatedToggles,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
@@ -1142,5 +1143,42 @@ describe("persisted delegated toggle state", () => {
       writePersistedDelegatedToggles(new Map([["env:t1", false]]), throwingStorage),
     ).not.toThrow();
     expect(readPersistedDelegatedToggles(null).size).toBe(0);
+  });
+
+  it("merges concurrent toggles from separate tabs without clobbering each other's keys", () => {
+    const store = new Map<string, string>();
+    const sharedStorage: Pick<Storage, "getItem" | "setItem"> = {
+      getItem: (key) => store.get(key) ?? null,
+      setItem: (key, value) => {
+        store.set(key, value);
+      },
+    };
+
+    const tabAInitial = readPersistedDelegatedToggles(sharedStorage);
+    const tabBInitial = readPersistedDelegatedToggles(sharedStorage);
+
+    const tabAAfter = persistDelegatedToggleChange({
+      current: tabAInitial,
+      parentKey: "env:tab-a",
+      expanded: false,
+      storage: sharedStorage,
+    });
+    expect([...tabAAfter.entries()]).toEqual([["env:tab-a", false]]);
+
+    // Tab B still holds its stale initial map, yet saving its own key preserves Tab A's key.
+    const tabBAfter = persistDelegatedToggleChange({
+      current: tabBInitial,
+      parentKey: "env:tab-b",
+      expanded: false,
+      storage: sharedStorage,
+    });
+    expect([...tabBAfter.entries()]).toEqual([
+      ["env:tab-a", false],
+      ["env:tab-b", false],
+    ]);
+    expect([...readPersistedDelegatedToggles(sharedStorage).entries()]).toEqual([
+      ["env:tab-a", false],
+      ["env:tab-b", false],
+    ]);
   });
 });
