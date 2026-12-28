@@ -480,6 +480,126 @@ describe("sidebar drag projection", () => {
     );
     expect(strategy({ ...args, rects, index: 5 })?.y).toBe(0);
   });
+
+  it("ignores expanded delegated row height when sampling baseline card height while preserving its actual displacement", () => {
+    const items = [
+      pinnedHeader,
+      divider,
+      thread("a1", "active"),
+      thread("a2", "active"),
+      settledHeader,
+      thread("s1", "settled"),
+    ];
+    const base = layout(items, "s1", "a1");
+    // Inflate `a1` as an expanded delegated tree row (200px instead of 82px) and shift rows below it.
+    const extra = 118;
+    const rects = base.rects.map((rect, index) =>
+      index === 2
+        ? { ...rect, height: rect.height + extra, bottom: rect.bottom + extra }
+        : index > 2
+          ? { ...rect, top: rect.top + extra, bottom: rect.bottom + extra }
+          : rect,
+    );
+    const expandedDelegatedKeys = new Set(["a1"]);
+    const strategy = createSidebarSortingStrategy({
+      items,
+      settledOrder: [],
+      settledExpanded: true,
+      expandedDelegatedKeys,
+    });
+
+    // Moving slim `s1` above expanded `a1` reserves standard single-card height (82 + 1 = 83), not 201.
+    const moveSlimIn = { ...base, rects };
+    expect(strategy({ ...moveSlimIn, index: 2 })?.y).toBe(83);
+    expect(strategy({ ...moveSlimIn, index: 3 })?.y).toBe(83);
+
+    // Reordering expanded `a1` below `a2` displaces `a2` by `a1`'s actual expanded height (200 + 1 = 201).
+    const reorderExpanded = { ...base, rects, activeIndex: 2, overIndex: 3 };
+    expect(strategy({ ...reorderExpanded, index: 3 })?.y).toBe(-201);
+  });
+
+  it("preserves expanded subtree height when dragging between settled and active in both directions", () => {
+    const items = [
+      pinnedHeader,
+      divider,
+      thread("a1", "active"),
+      thread("a2", "active"),
+      settledHeader,
+      thread("s1", "settled"),
+      thread("s2", "settled"),
+    ];
+    const subtreeHeight = 118;
+
+    // Direction 1: expanded settled `s1` (36 + 118 = 154) moves into Active above `a1`.
+    // Its projected card height is 82 + 118 = 200, shifting `a1` and `a2` down by 200 + 1 = 201.
+    const settledBase = layout(items, "s1", "a1");
+    const settledRects = settledBase.rects.map((rect, index) =>
+      index === 5
+        ? { ...rect, height: rect.height + subtreeHeight, bottom: rect.bottom + subtreeHeight }
+        : index > 5
+          ? { ...rect, top: rect.top + subtreeHeight, bottom: rect.bottom + subtreeHeight }
+          : rect,
+    );
+    const settledToActive = createSidebarSortingStrategy({
+      items,
+      settledOrder: ["s1", "s2"],
+      settledExpanded: true,
+      expandedDelegatedKeys: new Set(["s1"]),
+    });
+    expect(settledToActive({ ...settledBase, rects: settledRects, index: 2 })?.y).toBe(201);
+    expect(settledToActive({ ...settledBase, rects: settledRects, index: 3 })?.y).toBe(201);
+
+    // Direction 2: expanded active `a1` (82 + 118 = 200) moves into Settled between `s1` and `s2`.
+    // Removing `a1` pulls `a2`, `settledHeader`, `s1` up by 201, and inserting `a1` as an expanded
+    // slim row (36 + 118 = 154) pushes `s2` down by 155 relative to `s1` (net -201 + 155 = -46).
+    const activeBase = layout(items, "a1", "s2");
+    const activeRects = activeBase.rects.map((rect, index) =>
+      index === 2
+        ? { ...rect, height: rect.height + subtreeHeight, bottom: rect.bottom + subtreeHeight }
+        : index > 2
+          ? { ...rect, top: rect.top + subtreeHeight, bottom: rect.bottom + subtreeHeight }
+          : rect,
+    );
+    const activeToSettled = createSidebarSortingStrategy({
+      items,
+      settledOrder: ["s1", "a1", "s2"],
+      settledExpanded: true,
+      expandedDelegatedKeys: new Set(["a1"]),
+    });
+    expect(activeToSettled({ ...activeBase, rects: activeRects, index: 3 })?.y).toBe(-201);
+    expect(activeToSettled({ ...activeBase, rects: activeRects, index: 5 })?.y).toBe(-201);
+    expect(activeToSettled({ ...activeBase, rects: activeRects, index: 6 })?.y).toBe(-46);
+  });
+
+  it("uses measured primary row surface cardHeight when every card in the list is expanded", () => {
+    const items = [
+      pinnedHeader,
+      divider,
+      thread("a1", "active"),
+      settledHeader,
+      thread("s1", "settled"),
+    ];
+    // Compact card layout has 60px card surface + 100px subtree = 160px total expanded <li> height.
+    const compactCardHeight = 60;
+    const subtreeHeight = 100;
+    const base = layout(items, "s1", "a1", 1, compactCardHeight);
+    const rects = base.rects.map((rect, index) =>
+      index === 2
+        ? { ...rect, height: rect.height + subtreeHeight, bottom: rect.bottom + subtreeHeight }
+        : index > 2
+          ? { ...rect, top: rect.top + subtreeHeight, bottom: rect.bottom + subtreeHeight }
+          : rect,
+    );
+    const strategy = createSidebarSortingStrategy({
+      items,
+      settledOrder: ["s1"],
+      settledExpanded: true,
+      expandedDelegatedKeys: new Set(["a1"]),
+      cardHeight: compactCardHeight,
+    });
+    // Slim `s1` moving into Active reserves the measured 60px surface (+ 1px gap = 61px), not 83px.
+    expect(strategy({ ...base, rects, index: 2 })?.y).toBe(61);
+  });
 });
 
 describe("lifted card clearance", () => {

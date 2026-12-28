@@ -185,6 +185,7 @@ export function createSidebarSortingStrategy(input: {
   settledVisibleCount?: number;
   routeThreadKey?: string | null;
   snoozedThreadCount?: number;
+  expandedDelegatedKeys?: ReadonlySet<string>;
   cardHeight?: number;
   slimHeight?: number;
 }): SortingStrategy {
@@ -227,8 +228,12 @@ export function createSidebarSortingStrategy(input: {
         continue;
       }
       if (item.kind === "thread" && item.hidden) continue;
-      // Rows under a group heading have their own height.
-      if (item.kind === "thread" && item.group === undefined) {
+      // Rows under a group heading or with an expanded delegated subtree have their own height.
+      if (
+        item.kind === "thread" &&
+        item.group === undefined &&
+        !input.expandedDelegatedKeys?.has(item.key)
+      ) {
         if (item.section === "pinned" || item.section === "active" || item.section === "working")
           cardHeight ??= rects[index]?.height;
         else slimHeight ??= rects[index]?.height;
@@ -310,13 +315,13 @@ export function createSidebarSortingStrategy(input: {
     }
     marker("settled-header");
     section("settled");
+    const isCardSection = (section: SidebarSection) =>
+      section === "pinned" || section === "active" || section === "working";
     const heights = projected.map((item) => {
       const index = indices.get(sidebarListItemId(item));
       const rect = index === undefined ? undefined : rects[index];
       const fallback =
-        item.kind === "thread" &&
-        item.group === undefined &&
-        (item.section === "pinned" || item.section === "active" || item.section === "working")
+        item.kind === "thread" && item.group === undefined && isCardSection(item.section)
           ? cardHeight
           : slimHeight;
       const moved =
@@ -329,13 +334,19 @@ export function createSidebarSortingStrategy(input: {
         return (rect?.height ?? 0) - 1;
       }
       // A group drag shows no drop hints, so its placeholders keep their empty height.
-      return item.kind === "marker" && item.marker.endsWith("placeholder")
-        ? active.kind === "group"
-          ? (rect?.height ?? 0)
-          : slimHeight
-        : moved
-          ? fallback
-          : (rect?.height ?? fallback);
+      if (item.kind === "marker" && item.marker.endsWith("placeholder")) {
+        return active.kind === "group" ? (rect?.height ?? 0) : slimHeight;
+      }
+      if (!moved) {
+        return rect?.height ?? fallback;
+      }
+      if (input.expandedDelegatedKeys?.has(item.key) && rect !== undefined) {
+        const sourceBaseline =
+          item.group === undefined && isCardSection(active.section) ? cardHeight : slimHeight;
+        const subtreeHeight = Math.max(0, rect.height - sourceBaseline);
+        return fallback + subtreeHeight;
+      }
+      return fallback;
     });
     const firstShelf = items.findIndex(isShelfHeader);
     const shelfRect = rects[firstShelf];

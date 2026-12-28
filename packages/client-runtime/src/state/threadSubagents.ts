@@ -1,22 +1,39 @@
 import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 import type { EnvironmentId, NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import {
   canStopNativeSubagent,
   isOrchestrationV2WorkActive,
+  orchestrationV2SubagentDisplayStatus,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItemStatus,
 } from "@t3tools/contracts/orchestrationV2";
+import {
+  isProviderDriverKind,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
 import { copySorted } from "@t3tools/shared/Array";
+import { formatModelSlugName } from "@t3tools/shared/model";
 
+import { scopedThreadKey, scopeThreadRef } from "../environment/scoped.ts";
 import { resolveLinkedThreadOpen } from "../linkedThread.ts";
 import { sideThreadKindOf } from "../sideThread.ts";
+import { parseThreadKey } from "./entities.ts";
+import type { EnvironmentShellState } from "./environmentShells.ts";
+import type { EnvironmentThreadShell, ThreadRunSummary, ThreadRuntimeSummary } from "./models.ts";
+import type { EnvironmentThreadStatus } from "./threadState.ts";
+import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
 import {
   deriveWorkflowGroups,
   isActiveSubagentStatus,
   isTerminalSubagentStatus,
   projectedSubagentsToRuntime,
+  promptTitle,
   type SubagentWorkflowGroup,
 } from "./subagentRuntime.ts";
 import { selectLatestSubagentsByChildThread } from "./threadRelationships.ts";
@@ -1200,4 +1217,1518 @@ export function deriveThreadSubagentsOverview(input: {
     liveCount,
     settledCount,
   };
+}
+
+export type DelegatedChildStatusTone = "working" | "waiting" | "done" | "failed" | "stopped";
+
+export interface SidebarDelegatedChildRow {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId | null;
+  readonly isRemote: boolean;
+  readonly environmentLabel: string | null;
+  readonly title: string;
+  readonly providerInstanceId: ProviderInstanceId | null;
+  readonly modelSlug: string | null;
+  readonly status: OrchestrationV2TurnItemStatus;
+  readonly statusTone: DelegatedChildStatusTone;
+  readonly active: boolean;
+  readonly startedAt: string | null;
+  readonly completedAt: string | null;
+  readonly updatedAt: string | null;
+  /** Stable launch/creation timestamp used for ordering so status updates never reorder rows. */
+  readonly sortTimeMs: number;
+  readonly remoteChild: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly label: string;
+  } | null;
+  readonly subagentId: NodeId | null;
+}
+
+export function resolveDelegatedChildStatusTone(
+  status: OrchestrationV2TurnItemStatus,
+): DelegatedChildStatusTone {
+  switch (status) {
+    case "pending":
+    case "running":
+      return "working";
+    case "waiting":
+      return "waiting";
+    case "completed":
+      return "done";
+    case "failed":
+      return "failed";
+    case "idle":
+    case "cancelled":
+    case "interrupted":
+      return "stopped";
+  }
+}
+
+function humanizeProviderInstanceId(instanceId: string): string {
+  return instanceId
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[_:-]+/g, " ")
+    .trim()
+    .replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+/**
+ * Resolves a real provider driver from a known catalog driver or providerInstanceId.
+ * Remote launches record `driver: "remote"`, which is never a provider identity.
+ */
+export function resolveDelegatedProviderDriver(
+  providerInstanceId: string | null | undefined,
+  knownDriver?: ProviderDriverKind | null | undefined,
+): ProviderDriverKind | null {
+  if (knownDriver != null && knownDriver !== "remote") return knownDriver;
+  const trimmed = providerInstanceId?.trim();
+  if (!trimmed || trimmed === "remote") return null;
+  if (
+    isProviderDriverKind(trimmed) &&
+    Object.prototype.hasOwnProperty.call(PROVIDER_DISPLAY_NAMES, trimmed)
+  ) {
+    return trimmed;
+  }
+  const separatorIndex = trimmed.search(/[_:]/);
+  if (separatorIndex > 0) {
+    const prefix = trimmed.slice(0, separatorIndex);
+    if (
+      prefix !== "remote" &&
+      isProviderDriverKind(prefix) &&
+      Object.prototype.hasOwnProperty.call(PROVIDER_DISPLAY_NAMES, prefix)
+    ) {
+      return prefix;
+    }
+  }
+  return null;
+}
+
+export function formatDelegatedProviderModelLabel(input: {
+  readonly providerInstanceId: string | null | undefined;
+  readonly modelSlug: string | null | undefined;
+  readonly providerDisplayName?: string | null | undefined;
+  readonly resolvedModelName?: string | null | undefined;
+  readonly driverKind?: ProviderDriverKind | null | undefined;
+}): {
+  readonly driverKind: ProviderDriverKind | null;
+  readonly providerLabel: string | null;
+  readonly modelLabel: string | null;
+  readonly combinedLabel: string | null;
+} {
+  const driverKind = resolveDelegatedProviderDriver(input.providerInstanceId, input.driverKind);
+  const rawInstanceId = input.providerInstanceId?.trim();
+  const providerLabel =
+    input.providerDisplayName?.trim() ||
+    (driverKind !== null ? (PROVIDER_DISPLAY_NAMES[driverKind] ?? null) : null) ||
+    (rawInstanceId && rawInstanceId !== "remote"
+      ? humanizeProviderInstanceId(rawInstanceId)
+      : null);
+  const rawModel = input.modelSlug?.trim();
+  const modelLabel =
+    input.resolvedModelName?.trim() || (rawModel ? formatModelSlugName(rawModel) : null);
+  const combinedLabel =
+    providerLabel && modelLabel
+      ? modelLabel.toLowerCase().includes(providerLabel.toLowerCase())
+        ? modelLabel
+        : `${providerLabel} · ${modelLabel}`
+      : (modelLabel ?? providerLabel);
+  return { driverKind, providerLabel, modelLabel, combinedLabel };
+}
+
+export function connectedDelegatedChildStatus(
+  shell: Pick<
+    EnvironmentThreadShell,
+    | "hasPendingApprovals"
+    | "hasPendingUserInput"
+    | "blockedOnThreadWait"
+    | "runningSubagentCount"
+    | "pendingBackgroundTasks"
+    | "source"
+  >,
+): OrchestrationV2TurnItemStatus {
+  if (shell.hasPendingApprovals || shell.hasPendingUserInput || shell.blockedOnThreadWait) {
+    return "waiting";
+  }
+  const source = shell.source;
+  if (source.activityRunStatus != null) {
+    return normalizeSubagentStatus(source.activityRunStatus);
+  }
+  if (source.status === "queued") return "pending";
+  if (
+    source.status === "idle" &&
+    ((shell.runningSubagentCount ?? 0) > 0 ||
+      shell.pendingBackgroundTasks.some((task) => task.kind === "subagent"))
+  ) {
+    return "waiting";
+  }
+  if (source.status === "idle" && source.latestRunId !== null) return "completed";
+  return normalizeSubagentStatus(source.status);
+}
+
+export function isConnectedDelegatedChildActive(
+  shell: Pick<
+    EnvironmentThreadShell,
+    | "hasPendingApprovals"
+    | "hasPendingUserInput"
+    | "blockedOnThreadWait"
+    | "runningSubagentCount"
+    | "pendingBackgroundTasks"
+    | "source"
+  >,
+): boolean {
+  return isOrchestrationV2WorkActive(connectedDelegatedChildStatus(shell));
+}
+
+export function indexConnectedDelegatedChildren(
+  threads: ReadonlyArray<EnvironmentThreadShell>,
+): ReadonlyMap<string, ReadonlyArray<EnvironmentThreadShell>> {
+  const byParent = new Map<string, EnvironmentThreadShell[]>();
+  const seenByParent = new Map<string, Set<string>>();
+  for (const thread of threads) {
+    if (
+      thread.archivedAt !== null ||
+      thread.deletedAt !== null ||
+      thread.lineage.sideChat === true
+    ) {
+      continue;
+    }
+    let parentRef: ScopedThreadRef | null = null;
+    if (thread.delegatedFrom != null) {
+      parentRef = scopeThreadRef(thread.delegatedFrom.environmentId, thread.delegatedFrom.threadId);
+    } else if (
+      thread.lineage.relationshipToParent === "subagent" &&
+      thread.lineage.parentThreadId !== null
+    ) {
+      parentRef = scopeThreadRef(thread.environmentId, thread.lineage.parentThreadId);
+    }
+    if (
+      parentRef === null ||
+      (parentRef.environmentId === thread.environmentId && parentRef.threadId === thread.id)
+    ) {
+      continue;
+    }
+    const parentKey = scopedThreadKey(parentRef);
+    const childKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    let seen = seenByParent.get(parentKey);
+    if (seen === undefined) {
+      seen = new Set();
+      seenByParent.set(parentKey, seen);
+    }
+    if (seen.has(childKey)) continue;
+    seen.add(childKey);
+    const list = byParent.get(parentKey);
+    if (list === undefined) byParent.set(parentKey, [thread]);
+    else list.push(thread);
+  }
+  return byParent;
+}
+
+const EMPTY_NORMALIZED_EXCLUDED_KEYS: ReadonlySet<string> = new Set();
+const NORMALIZED_EXCLUDED_KEY_SETS = new WeakSet<ReadonlySet<string>>();
+NORMALIZED_EXCLUDED_KEY_SETS.add(EMPTY_NORMALIZED_EXCLUDED_KEYS);
+
+function markNormalizedExcludedSet(set: ReadonlySet<string>): ReadonlySet<string> {
+  NORMALIZED_EXCLUDED_KEY_SETS.add(set);
+  return set;
+}
+
+function isReadonlySet(value: Iterable<string>): value is ReadonlySet<string> {
+  return value instanceof Set;
+}
+
+export function collectArchivedDelegatedChildKeys(
+  threads: ReadonlyArray<EnvironmentThreadShell>,
+): ReadonlySet<string> {
+  let archived: Set<string> | null = null;
+  for (const thread of threads) {
+    if (thread.archivedAt === null && thread.deletedAt === null) continue;
+    if (thread.lineage.sideChat === true) continue;
+    if (thread.delegatedFrom != null || thread.lineage.relationshipToParent === "subagent") {
+      archived ??= new Set();
+      archived.add(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)));
+    }
+  }
+  return archived === null ? EMPTY_NORMALIZED_EXCLUDED_KEYS : markNormalizedExcludedSet(archived);
+}
+
+/**
+ * Normalizes keys from either `threadKey` (`environmentId\0threadId`) or `scopedThreadKey`
+ * (`environmentId:threadId`) into `scopedThreadKey` format.
+ */
+export function normalizeExcludedDelegatedKeys(keys: Iterable<string>): ReadonlySet<string> {
+  if (isReadonlySet(keys)) {
+    if (keys.size === 0) return EMPTY_NORMALIZED_EXCLUDED_KEYS;
+    if (NORMALIZED_EXCLUDED_KEY_SETS.has(keys)) return keys;
+    let hasNullByteKey = false;
+    for (const key of keys) {
+      if (key.includes("\u0000")) {
+        hasNullByteKey = true;
+        break;
+      }
+    }
+    if (!hasNullByteKey) return markNormalizedExcludedSet(keys);
+  }
+  const normalized = new Set<string>();
+  for (const key of keys) {
+    if (key.includes("\u0000")) {
+      normalized.add(scopedThreadKey(parseThreadKey(key)));
+    } else {
+      normalized.add(key);
+    }
+  }
+  return normalized.size === 0
+    ? EMPTY_NORMALIZED_EXCLUDED_KEYS
+    : markNormalizedExcludedSet(normalized);
+}
+
+export function mergeExcludedDelegatedScopedKeys(
+  ...sources: ReadonlyArray<Iterable<string> | undefined>
+): ReadonlySet<string> {
+  let singleSource: Iterable<string> | null = null;
+  let nonEmptyCount = 0;
+  for (const source of sources) {
+    if (source === undefined) continue;
+    if (isReadonlySet(source) && source.size === 0) continue;
+    singleSource = source;
+    nonEmptyCount += 1;
+  }
+  if (nonEmptyCount === 0) return EMPTY_NORMALIZED_EXCLUDED_KEYS;
+  if (nonEmptyCount === 1 && singleSource !== null) {
+    return normalizeExcludedDelegatedKeys(singleSource);
+  }
+  let merged: Set<string> | null = null;
+  for (const source of sources) {
+    if (source === undefined) continue;
+    if (isReadonlySet(source) && source.size === 0) continue;
+    for (const key of source) {
+      merged ??= new Set();
+      if (key.includes("\u0000")) {
+        merged.add(scopedThreadKey(parseThreadKey(key)));
+      } else {
+        merged.add(key);
+      }
+    }
+  }
+  return merged === null ? EMPTY_NORMALIZED_EXCLUDED_KEYS : markNormalizedExcludedSet(merged);
+}
+
+export interface DelegatedEnvironmentShellAuthorityEntry {
+  readonly presentThreadIds: ReadonlySet<ThreadId>;
+  readonly olderSettledBeforeMs: number | null;
+}
+
+export interface DelegatedEnvironmentShellAuthority {
+  /** Authoritative removal/archive scoped keys observed across environment shells (live or cached). */
+  readonly removedScopedKeys: ReadonlySet<string>;
+  /**
+   * Per live environment whose snapshot is loaded: thread IDs currently in `snapshot.threads` and
+   * the `olderSettled.before` cutoff (null when no older settled threads were omitted).
+   */
+  readonly liveEnvironments: ReadonlyMap<EnvironmentId, DelegatedEnvironmentShellAuthorityEntry>;
+}
+
+function readonlySetsEqual<T>(left: ReadonlySet<T>, right: ReadonlySet<T>): boolean {
+  if (left.size !== right.size) return false;
+  for (const item of left) {
+    if (!right.has(item)) return false;
+  }
+  return true;
+}
+
+function collectEnvironmentShellAuthoritySets(
+  environmentId: EnvironmentId,
+  state: Pick<EnvironmentShellState, "removedAt" | "snapshot">,
+): {
+  readonly presentThreadIds: Set<ThreadId>;
+  readonly envRemovedScopedKeys: Set<string>;
+} {
+  const presentThreadIds = new Set<ThreadId>();
+  const envRemovedScopedKeys = new Set<string>();
+  if (Option.isSome(state.snapshot)) {
+    const snapshot = state.snapshot.value;
+    for (const thread of snapshot.threads) {
+      if (thread.archivedAt === null && thread.deletedAt === null) {
+        presentThreadIds.add(thread.id);
+      } else {
+        envRemovedScopedKeys.add(scopedThreadKey(scopeThreadRef(environmentId, thread.id)));
+      }
+    }
+    for (const archived of snapshot.archivedThreads) {
+      if (!presentThreadIds.has(archived.id)) {
+        envRemovedScopedKeys.add(scopedThreadKey(scopeThreadRef(environmentId, archived.id)));
+      }
+    }
+  }
+  for (const threadId of state.removedAt.keys()) {
+    if (!presentThreadIds.has(threadId)) {
+      envRemovedScopedKeys.add(scopedThreadKey(scopeThreadRef(environmentId, threadId)));
+    }
+  }
+  return { presentThreadIds, envRemovedScopedKeys };
+}
+
+export function deriveDelegatedEnvironmentShellAuthority(
+  states: Iterable<
+    readonly [EnvironmentId, Pick<EnvironmentShellState, "status" | "removedAt" | "snapshot">]
+  >,
+): DelegatedEnvironmentShellAuthority {
+  const removedScopedKeys = new Set<string>();
+  const liveEnvironments = new Map<EnvironmentId, DelegatedEnvironmentShellAuthorityEntry>();
+  for (const [environmentId, state] of states) {
+    const { presentThreadIds, envRemovedScopedKeys } = collectEnvironmentShellAuthoritySets(
+      environmentId,
+      state,
+    );
+    for (const key of envRemovedScopedKeys) {
+      removedScopedKeys.add(key);
+    }
+    // Absence-based inference only applies to live snapshots; explicit archive/removal evidence persists offline.
+    if (state.status !== "live" || Option.isNone(state.snapshot)) continue;
+    const snapshot = state.snapshot.value;
+    const hasOmittedOlderSettled =
+      snapshot.olderSettled !== undefined &&
+      snapshot.olderSettled.counts.some((entry) => entry.count > 0);
+    const olderSettledBeforeMs = hasOmittedOlderSettled
+      ? parseIsoEpochMs(snapshot.olderSettled!.before)
+      : null;
+    liveEnvironments.set(environmentId, {
+      presentThreadIds,
+      olderSettledBeforeMs,
+    });
+  }
+  return {
+    removedScopedKeys:
+      removedScopedKeys.size === 0
+        ? EMPTY_NORMALIZED_EXCLUDED_KEYS
+        : markNormalizedExcludedSet(removedScopedKeys),
+    liveEnvironments,
+  };
+}
+
+interface CachedEnvironmentShellAuthority {
+  readonly isLive: boolean;
+  readonly hasSnapshot: boolean;
+  readonly olderSettledBeforeRaw: string | null;
+  readonly olderSettledBeforeMs: number | null;
+  readonly threadsRef: OrchestrationV2ThreadShell[] | readonly OrchestrationV2ThreadShell[] | null;
+  readonly archivedThreadsRef: ReadonlyArray<{ readonly id: ThreadId }> | null;
+  readonly removedAtRef: EnvironmentShellState["removedAt"];
+  readonly presentThreadIds: ReadonlySet<ThreadId>;
+  readonly envRemovedScopedKeys: ReadonlySet<string>;
+  readonly liveEntry: DelegatedEnvironmentShellAuthorityEntry | null;
+}
+
+export function makeDelegatedEnvironmentShellAuthoritySelector() {
+  const cachedByEnvironment = new Map<EnvironmentId, CachedEnvironmentShellAuthority>();
+  let previousAuthority: DelegatedEnvironmentShellAuthority | null = null;
+
+  return (
+    states: Iterable<
+      readonly [EnvironmentId, Pick<EnvironmentShellState, "status" | "removedAt" | "snapshot">]
+    >,
+  ): DelegatedEnvironmentShellAuthority => {
+    const seenEnvironments = new Set<EnvironmentId>();
+    const nextLiveEnvironments = new Map<EnvironmentId, DelegatedEnvironmentShellAuthorityEntry>();
+    const removedParts: Array<ReadonlySet<string>> = [];
+
+    for (const [environmentId, state] of states) {
+      seenEnvironments.add(environmentId);
+      const hasSnapshot = Option.isSome(state.snapshot);
+      const snapshot = hasSnapshot ? state.snapshot.value : null;
+      const isLive = state.status === "live" && snapshot !== null;
+      const hasOmittedOlderSettled =
+        isLive &&
+        snapshot.olderSettled !== undefined &&
+        snapshot.olderSettled.counts.some((entry) => entry.count > 0);
+      const olderSettledBeforeRaw = hasOmittedOlderSettled ? snapshot.olderSettled!.before : null;
+      const olderSettledBeforeMs =
+        olderSettledBeforeRaw !== null ? parseIsoEpochMs(olderSettledBeforeRaw) : null;
+      const threadsRef = snapshot?.threads ?? null;
+      const archivedThreadsRef = snapshot?.archivedThreads ?? null;
+      const prior = cachedByEnvironment.get(environmentId);
+
+      let entry: CachedEnvironmentShellAuthority;
+      if (
+        prior !== undefined &&
+        prior.isLive === isLive &&
+        prior.hasSnapshot === hasSnapshot &&
+        prior.olderSettledBeforeRaw === olderSettledBeforeRaw &&
+        prior.olderSettledBeforeMs === olderSettledBeforeMs &&
+        prior.threadsRef === threadsRef &&
+        prior.archivedThreadsRef === archivedThreadsRef &&
+        prior.removedAtRef === state.removedAt
+      ) {
+        entry = prior;
+      } else {
+        const derived = collectEnvironmentShellAuthoritySets(environmentId, state);
+        const presentThreadIds =
+          prior !== undefined && readonlySetsEqual(prior.presentThreadIds, derived.presentThreadIds)
+            ? prior.presentThreadIds
+            : derived.presentThreadIds;
+        const envRemovedScopedKeys =
+          prior !== undefined &&
+          readonlySetsEqual(prior.envRemovedScopedKeys, derived.envRemovedScopedKeys)
+            ? prior.envRemovedScopedKeys
+            : derived.envRemovedScopedKeys;
+        const liveEntry = !isLive
+          ? null
+          : prior?.liveEntry != null &&
+              prior.liveEntry.presentThreadIds === presentThreadIds &&
+              prior.liveEntry.olderSettledBeforeMs === olderSettledBeforeMs &&
+              prior.olderSettledBeforeRaw === olderSettledBeforeRaw
+            ? prior.liveEntry
+            : { presentThreadIds, olderSettledBeforeMs };
+        entry = {
+          isLive,
+          hasSnapshot,
+          olderSettledBeforeRaw,
+          olderSettledBeforeMs,
+          threadsRef,
+          archivedThreadsRef,
+          removedAtRef: state.removedAt,
+          presentThreadIds,
+          envRemovedScopedKeys,
+          liveEntry,
+        };
+        cachedByEnvironment.set(environmentId, entry);
+      }
+
+      if (entry.liveEntry !== null) {
+        nextLiveEnvironments.set(environmentId, entry.liveEntry);
+      }
+      if (entry.envRemovedScopedKeys.size > 0) {
+        removedParts.push(entry.envRemovedScopedKeys);
+      }
+    }
+
+    for (const environmentId of cachedByEnvironment.keys()) {
+      if (!seenEnvironments.has(environmentId)) {
+        cachedByEnvironment.delete(environmentId);
+      }
+    }
+
+    const candidateRemovedKeys = new Set<string>();
+    for (const partSet of removedParts) {
+      for (const key of partSet) {
+        candidateRemovedKeys.add(key);
+      }
+    }
+
+    const sameLiveMap =
+      previousAuthority !== null &&
+      nextLiveEnvironments.size === previousAuthority.liveEnvironments.size &&
+      [...nextLiveEnvironments].every(
+        ([environmentId, liveEntry]) =>
+          previousAuthority!.liveEnvironments.get(environmentId) === liveEntry,
+      );
+    const liveEnvironments = sameLiveMap
+      ? previousAuthority!.liveEnvironments
+      : nextLiveEnvironments;
+    const removedScopedKeys =
+      previousAuthority !== null &&
+      readonlySetsEqual(previousAuthority.removedScopedKeys, candidateRemovedKeys)
+        ? previousAuthority.removedScopedKeys
+        : candidateRemovedKeys.size === 0
+          ? EMPTY_NORMALIZED_EXCLUDED_KEYS
+          : markNormalizedExcludedSet(candidateRemovedKeys);
+
+    if (
+      previousAuthority !== null &&
+      liveEnvironments === previousAuthority.liveEnvironments &&
+      removedScopedKeys === previousAuthority.removedScopedKeys
+    ) {
+      return previousAuthority;
+    }
+    previousAuthority = { removedScopedKeys, liveEnvironments };
+    return previousAuthority;
+  };
+}
+
+export function isConnectedDelegatedShellFresh(
+  shell: Pick<EnvironmentThreadShell, "environmentId" | "connectionPhase">,
+  connectedEnvironmentIds: ReadonlySet<EnvironmentId> | undefined,
+): boolean {
+  if (shell.connectionPhase !== undefined && shell.connectionPhase !== "connected") {
+    return false;
+  }
+  if (connectedEnvironmentIds !== undefined && !connectedEnvironmentIds.has(shell.environmentId)) {
+    return false;
+  }
+  return true;
+}
+
+export function isParentDelegatedThreadFresh(
+  thread: {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"];
+  },
+  connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined,
+): boolean {
+  if (thread.connectionPhase !== undefined && thread.connectionPhase !== "connected") {
+    return false;
+  }
+  if (
+    thread.environmentId !== undefined &&
+    connectedEnvironmentIds !== undefined &&
+    !connectedEnvironmentIds.has(thread.environmentId)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function hasActiveDelegatedChildren(
+  thread: Pick<
+    EnvironmentThreadShell,
+    "runningSubagentCount" | "remoteWorking" | "pendingBackgroundTasks"
+  > & {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"];
+  },
+  connectedChildren: ReadonlyArray<EnvironmentThreadShell>,
+  connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined,
+): boolean {
+  const parentFresh = isParentDelegatedThreadFresh(thread, connectedEnvironmentIds);
+  const hasFreshActiveShell = connectedChildren.some(
+    (child) =>
+      isConnectedDelegatedShellFresh(child, connectedEnvironmentIds) &&
+      isConnectedDelegatedChildActive(child),
+  );
+  return (
+    hasFreshActiveShell ||
+    (parentFresh &&
+      ((thread.runningSubagentCount ?? 0) > 0 ||
+        thread.pendingBackgroundTasks.some((task) => task.kind === "subagent") ||
+        (connectedChildren.length === 0 && thread.remoteWorking === true)))
+  );
+}
+
+export function canExpandDelegatedTree(
+  thread: Pick<
+    EnvironmentThreadShell,
+    "runningSubagentCount" | "remoteWorking" | "pendingBackgroundTasks"
+  > & {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"];
+  },
+  connectedChildren: ReadonlyArray<EnvironmentThreadShell>,
+  hasKnownSubagents = false,
+  connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined,
+): boolean {
+  return (
+    connectedChildren.length > 0 ||
+    hasKnownSubagents ||
+    hasActiveDelegatedChildren(thread, connectedChildren, connectedEnvironmentIds)
+  );
+}
+
+export const IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE = "1|0|0:|0|";
+
+export type ParentDelegatedSignalThread = Pick<
+  EnvironmentThreadShell,
+  "runningSubagentCount" | "remoteWorking" | "pendingBackgroundTasks"
+> & {
+  readonly environmentId?: EnvironmentId | undefined;
+  readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"];
+  readonly runtime?: Pick<ThreadRuntimeSummary, "activeRunId"> | null | undefined;
+  readonly latestRun?: Pick<ThreadRunSummary, "runId"> | null | undefined;
+  readonly source?: Pick<OrchestrationV2ThreadShell, "activeRunId" | "latestRunId"> | undefined;
+};
+
+export function buildConnectedDelegatedSignature(
+  connectedChildren: ReadonlyArray<EnvironmentThreadShell>,
+  connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined,
+): string {
+  if (connectedChildren.length === 0) return "";
+  return connectedChildren
+    .map((child) => {
+      const key = scopedThreadKey(scopeThreadRef(child.environmentId, child.id));
+      const fresh = isConnectedDelegatedShellFresh(child, connectedEnvironmentIds) ? "1" : "0";
+      const status = connectedDelegatedChildStatus(child);
+      const activeRunId = child.source.activeRunId ?? "";
+      const latestRunId = child.source.latestRunId ?? "";
+      const latestRunRequestedMs = dateTimeMillis(child.source.latestRunRequestedAt);
+      const activityStartedMs = dateTimeMillis(child.source.activityRunStartedAt);
+      return `${key}@${fresh}:${status}:${activeRunId}:${latestRunId}:${latestRunRequestedMs}:${activityStartedMs}`;
+    })
+    .sort()
+    .join("|");
+}
+
+export function buildParentDelegatedSignalSignature(
+  thread: ParentDelegatedSignalThread,
+  connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined,
+): string {
+  const fresh = isParentDelegatedThreadFresh(thread, connectedEnvironmentIds) ? 1 : 0;
+  const runningCount = thread.runningSubagentCount ?? 0;
+  const pendingSubagentIds = thread.pendingBackgroundTasks
+    .filter((task) => task.kind === "subagent")
+    .map((task) => task.taskId)
+    .sort();
+  const remoteWorking = thread.remoteWorking === true ? 1 : 0;
+  const hasOwnSignal = runningCount > 0 || pendingSubagentIds.length > 0 || remoteWorking > 0;
+  const runIdentity = hasOwnSignal
+    ? String(
+        thread.latestRun?.runId ??
+          thread.source?.latestRunId ??
+          thread.runtime?.activeRunId ??
+          thread.source?.activeRunId ??
+          "",
+      )
+    : "";
+  return `${fresh}|${runningCount}|${pendingSubagentIds.length}:${pendingSubagentIds.join(",")}|${remoteWorking}|${runIdentity}`;
+}
+
+/**
+ * While a parent is connected, only synchronized (`"live"` with an active synchronized stream, or
+ * `"deleted"`) detail streams whose runs have caught up to the parent's active delegation signal
+ * may commit authoritative snapshots; `"cached"`, `"synchronizing"`, and unsynchronized warm-resume
+ * `"live"` projections display provisionally while keeping the live subscription mounted.
+ */
+export function resolveDelegatedTreeSnapshotAuthority(input: {
+  readonly detailStatus: EnvironmentThreadStatus;
+  readonly detailSynchronized?: boolean | undefined;
+  readonly parentFresh: boolean;
+  readonly count: number;
+  readonly activeCount?: number | undefined;
+  readonly parentThread?: ParentDelegatedSignalThread | null | undefined;
+  readonly projection?: Pick<Projection, "runs"> | null | undefined;
+}): {
+  readonly authoritative: boolean;
+  readonly loading: boolean;
+} {
+  if (!input.parentFresh || input.detailStatus === "deleted") {
+    return { authoritative: true, loading: false };
+  }
+  const streamSynchronized = input.detailStatus === "live" && input.detailSynchronized !== false;
+  if (!streamSynchronized) {
+    return { authoritative: false, loading: input.count === 0 };
+  }
+  const activeCount = input.activeCount ?? 0;
+  const parent = input.parentThread;
+  if (activeCount === 0 && parent != null) {
+    const parentSignalsActiveWork =
+      (parent.runningSubagentCount ?? 0) > 0 ||
+      parent.pendingBackgroundTasks.some((task) => task.kind === "subagent") ||
+      parent.remoteWorking === true;
+    const expectedParentRunId =
+      parent.runtime?.activeRunId ??
+      parent.source?.activeRunId ??
+      parent.latestRun?.runId ??
+      parent.source?.latestRunId ??
+      null;
+    if (
+      parentSignalsActiveWork &&
+      expectedParentRunId !== null &&
+      (input.projection == null ||
+        !input.projection.runs.some((run) => run.id === expectedParentRunId))
+    ) {
+      return { authoritative: false, loading: input.count === 0 };
+    }
+  }
+  return { authoritative: true, loading: false };
+}
+
+export interface AuthoritativeDelegatedSnapshot {
+  readonly count: number;
+  readonly activeCount: number;
+  readonly signature: string;
+  readonly rawConnectedSignature: string;
+  readonly parentSignalSignature?: string | undefined;
+  readonly childKeys?: ReadonlyArray<string> | undefined;
+}
+
+export interface DelegatedLayoutSnapshotUpdate extends AuthoritativeDelegatedSnapshot {
+  readonly loading: boolean;
+  readonly authoritative: boolean;
+}
+
+function stringArraysEqual(
+  left: ReadonlyArray<string> | undefined,
+  right: ReadonlyArray<string> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined || left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+export function updateRenderedDelegatedLayout(
+  current: ReadonlyMap<string, string>,
+  parentKey: string,
+  snapshot: Pick<DelegatedLayoutSnapshotUpdate, "count" | "signature" | "loading"> | null,
+): ReadonlyMap<string, string> {
+  if (snapshot === null) {
+    if (!current.has(parentKey)) return current;
+    const next = new Map(current);
+    next.delete(parentKey);
+    return next;
+  }
+  const token = snapshot.loading ? "loading" : `ready:${snapshot.count}:${snapshot.signature}`;
+  if (current.get(parentKey) === token) return current;
+  const next = new Map(current);
+  next.set(parentKey, token);
+  return next;
+}
+
+export function updateKnownDelegatedSnapshot(
+  current: ReadonlyMap<string, AuthoritativeDelegatedSnapshot>,
+  parentKey: string,
+  snapshot: DelegatedLayoutSnapshotUpdate | null,
+): ReadonlyMap<string, AuthoritativeDelegatedSnapshot> {
+  // Unmount (null) or non-authoritative hydration never clears or invalidates known snapshots.
+  if (snapshot === null || !snapshot.authoritative) return current;
+  const prior = current.get(parentKey);
+  if (
+    prior?.count === snapshot.count &&
+    prior.activeCount === snapshot.activeCount &&
+    prior.signature === snapshot.signature &&
+    prior.rawConnectedSignature === snapshot.rawConnectedSignature &&
+    prior.parentSignalSignature === snapshot.parentSignalSignature &&
+    stringArraysEqual(prior.childKeys, snapshot.childKeys)
+  ) {
+    return current;
+  }
+  const next = new Map(current);
+  next.set(parentKey, {
+    count: snapshot.count,
+    activeCount: snapshot.activeCount,
+    signature: snapshot.signature,
+    rawConnectedSignature: snapshot.rawConnectedSignature,
+    parentSignalSignature: snapshot.parentSignalSignature,
+    childKeys: snapshot.childKeys,
+  });
+  return next;
+}
+
+/**
+ * Permanently prunes explicitly archived/removed child keys from remembered snapshots (so clearing
+ * `removedAt` on a later shell refresh never resurrects an archived child) and ratchets settled
+ * online snapshots down to the idle parent signature once a lagging parent shell clears to 0.
+ */
+export function ratchetKnownDelegatedSnapshots(input: {
+  readonly current: ReadonlyMap<string, AuthoritativeDelegatedSnapshot>;
+  readonly threadByKey: ReadonlyMap<string, ParentDelegatedSignalThread>;
+  readonly connectedByParent: ReadonlyMap<string, ReadonlyArray<EnvironmentThreadShell>>;
+  readonly connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
+  readonly permanentlyRemovedScopedKeys?: ReadonlySet<string> | undefined;
+}): ReadonlyMap<string, AuthoritativeDelegatedSnapshot> {
+  if (input.current.size === 0) return input.current;
+  const removedKeys = mergeExcludedDelegatedScopedKeys(input.permanentlyRemovedScopedKeys);
+  let next: Map<string, AuthoritativeDelegatedSnapshot> | null = null;
+  for (const [key, known] of input.current) {
+    let working = known;
+    if (removedKeys.size > 0) {
+      const knownKeys =
+        working.childKeys !== undefined
+          ? working.childKeys
+          : working.signature.length > 0
+            ? working.signature.split("|")
+            : undefined;
+      if (knownKeys !== undefined && knownKeys.some((childKey) => removedKeys.has(childKey))) {
+        const prunedChildKeys = knownKeys.filter((childKey) => !removedKeys.has(childKey));
+        const prunedCount = prunedChildKeys.length;
+        const prunedActiveCount = Math.min(working.activeCount, prunedCount);
+        const visibleConnected = (input.connectedByParent.get(key) ?? []).filter(
+          (child) =>
+            child.archivedAt === null &&
+            child.deletedAt === null &&
+            child.lineage.sideChat !== true &&
+            !removedKeys.has(scopedThreadKey(scopeThreadRef(child.environmentId, child.id))),
+        );
+        working = {
+          ...working,
+          count: prunedCount,
+          activeCount: prunedActiveCount,
+          signature: prunedChildKeys.join("|"),
+          childKeys: prunedChildKeys,
+          rawConnectedSignature:
+            prunedActiveCount === 0
+              ? buildConnectedDelegatedSignature(visibleConnected, input.connectedEnvironmentIds)
+              : working.rawConnectedSignature,
+        };
+      }
+    }
+
+    if (
+      working.activeCount === 0 &&
+      working.parentSignalSignature !== undefined &&
+      working.parentSignalSignature !== IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE &&
+      !working.parentSignalSignature.startsWith("0|")
+    ) {
+      const thread = input.threadByKey.get(key);
+      if (
+        thread !== undefined &&
+        buildParentDelegatedSignalSignature(thread, input.connectedEnvironmentIds) ===
+          IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE
+      ) {
+        const rawConnected = buildConnectedDelegatedSignature(
+          input.connectedByParent.get(key) ?? [],
+          input.connectedEnvironmentIds,
+        );
+        if (rawConnected === working.rawConnectedSignature) {
+          working = {
+            ...working,
+            parentSignalSignature: IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE,
+          };
+        }
+      }
+    }
+
+    if (working !== known) {
+      next ??= new Map(input.current);
+      next.set(key, working);
+    }
+  }
+  return next ?? input.current;
+}
+
+/**
+ * Reconciles parent disclosure, badge count, and live activity with the authoritative merged child
+ * snapshot strictly via underlying parent/child signal signatures (decoupled from mount state),
+ * reconciles remembered child keys against explicit archive/removal/hidden exclusions, and gates
+ * raw fallback activity on both parent and child connection freshness.
+ */
+export function resolveParentDelegatedPresentation(input: {
+  readonly thread: ParentDelegatedSignalThread;
+  readonly connectedChildren: ReadonlyArray<EnvironmentThreadShell>;
+  readonly connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
+  readonly excludedScopedKeys?: ReadonlySet<string> | undefined;
+  readonly environmentShellAuthority?:
+    | Pick<DelegatedEnvironmentShellAuthority, "removedScopedKeys">
+    | undefined;
+  readonly authoritativeSnapshot?: AuthoritativeDelegatedSnapshot | null | undefined;
+  readonly routeHasProjectionSubagents?: boolean | undefined;
+}): {
+  readonly canExpand: boolean;
+  readonly hasActive: boolean;
+  readonly badgeCount: number;
+} {
+  const excludedKeys = mergeExcludedDelegatedScopedKeys(
+    input.excludedScopedKeys,
+    input.environmentShellAuthority?.removedScopedKeys,
+  );
+  const rawConnectedSignature = buildConnectedDelegatedSignature(
+    input.connectedChildren,
+    input.connectedEnvironmentIds,
+  );
+  const parentFresh = isParentDelegatedThreadFresh(input.thread, input.connectedEnvironmentIds);
+  const parentSignalSignature = buildParentDelegatedSignalSignature(
+    input.thread,
+    input.connectedEnvironmentIds,
+  );
+  const parentOwnPendingSubagents = input.thread.pendingBackgroundTasks.filter(
+    (task) => task.kind === "subagent",
+  ).length;
+  const parentOwnRunning = parentFresh
+    ? Math.max(input.thread.runningSubagentCount ?? 0, parentOwnPendingSubagents)
+    : 0;
+  const snapshot = input.authoritativeSnapshot;
+  const snapshotKeys =
+    snapshot == null
+      ? undefined
+      : snapshot.childKeys !== undefined
+        ? snapshot.childKeys
+        : snapshot.signature.length > 0
+          ? snapshot.signature.split("|")
+          : snapshot.count === 0
+            ? []
+            : undefined;
+  let removedRememberedKey = false;
+  const remainingRememberedKeys = new Set<string>();
+  if (snapshotKeys !== undefined) {
+    for (const key of snapshotKeys) {
+      if (excludedKeys.has(key)) {
+        removedRememberedKey = true;
+      } else {
+        remainingRememberedKeys.add(key);
+      }
+    }
+  }
+  const snapshotParentSignalSignature =
+    snapshot?.parentSignalSignature ?? IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE;
+  const snapshotParentWasFresh = !snapshotParentSignalSignature.startsWith("0|");
+  const parentHasNoOwnActivity = parentSignalSignature === IDLE_PARENT_DELEGATED_SIGNAL_SIGNATURE;
+  const snapshotCurrent =
+    snapshot != null &&
+    snapshot.rawConnectedSignature === rawConnectedSignature &&
+    (snapshotParentSignalSignature === parentSignalSignature ||
+      (snapshotParentWasFresh &&
+        parentFresh &&
+        snapshot.activeCount === 0 &&
+        parentHasNoOwnActivity));
+
+  if (snapshotCurrent && (!removedRememberedKey || snapshot.activeCount === 0)) {
+    const effectiveCount =
+      removedRememberedKey && snapshotKeys !== undefined
+        ? remainingRememberedKeys.size
+        : snapshot.count;
+    return {
+      canExpand: effectiveCount > 0,
+      hasActive: snapshot.activeCount > 0 && effectiveCount > 0,
+      badgeCount: effectiveCount,
+    };
+  }
+
+  const visibleConnectedChildren = input.connectedChildren.filter((child) => {
+    if (child.archivedAt !== null || child.deletedAt !== null || child.lineage.sideChat === true) {
+      return false;
+    }
+    const key = scopedThreadKey(scopeThreadRef(child.environmentId, child.id));
+    return !excludedKeys.has(key);
+  });
+  const freshActiveConnected = visibleConnectedChildren.filter(
+    (child) =>
+      isConnectedDelegatedShellFresh(child, input.connectedEnvironmentIds) &&
+      isConnectedDelegatedChildActive(child),
+  ).length;
+  const runningCount = Math.max(parentOwnRunning, freshActiveConnected);
+  const hasActive =
+    runningCount > 0 ||
+    (parentFresh && visibleConnectedChildren.length === 0 && input.thread.remoteWorking === true);
+  const knownChildKeys = new Set<string>(remainingRememberedKeys);
+  for (const child of visibleConnectedChildren) {
+    knownChildKeys.add(scopedThreadKey(scopeThreadRef(child.environmentId, child.id)));
+  }
+  const rememberedCount =
+    snapshot != null && snapshotKeys === undefined ? snapshot.count : knownChildKeys.size;
+  const canExpand =
+    rememberedCount > 0 ||
+    hasActive ||
+    (snapshot == null && input.routeHasProjectionSubagents === true);
+  return {
+    canExpand,
+    hasActive,
+    badgeCount: Math.max(rememberedCount, runningCount),
+  };
+}
+
+function nonEmptyTrimmed(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+function parseIsoEpochMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function collectScopedSubagentKeys(
+  parentEnvironmentId: EnvironmentId,
+  subagent: Subagent,
+  target: Set<string>,
+): void {
+  if (subagent.childThreadId !== null) {
+    target.add(scopedThreadKey(scopeThreadRef(parentEnvironmentId, subagent.childThreadId)));
+  }
+  if (subagent.remoteChild !== undefined) {
+    target.add(
+      scopedThreadKey(
+        scopeThreadRef(subagent.remoteChild.environmentId, subagent.remoteChild.threadId),
+      ),
+    );
+  }
+  for (const agent of subagent.workflow?.agents ?? []) {
+    if (agent.childThreadId != null) {
+      target.add(
+        scopedThreadKey(scopeThreadRef(parentEnvironmentId, agent.childThreadId as ThreadId)),
+      );
+    }
+  }
+}
+
+function partitionDelegatedProjectionSubagents(
+  parentEnvironmentId: EnvironmentId,
+  projection: Pick<Projection, "runs" | "subagents"> | null | undefined,
+) {
+  if (projection == null) {
+    return { eligible: [] as Subagent[], rolledBackOnlyScopedKeys: new Set<string>() };
+  }
+  const rolledBackRunIds = new Set(
+    projection.runs.filter((run) => run.status === "rolled_back").map((run) => run.id),
+  );
+  const eligible: Subagent[] = [];
+  const kept = new Set<string>();
+  const rolledBackOnly = new Set<string>();
+  for (const subagent of projection.subagents) {
+    if (subagent.runId !== null && rolledBackRunIds.has(subagent.runId)) {
+      collectScopedSubagentKeys(parentEnvironmentId, subagent, rolledBackOnly);
+      continue;
+    }
+    eligible.push(subagent);
+    collectScopedSubagentKeys(parentEnvironmentId, subagent, kept);
+  }
+  for (const key of kept) rolledBackOnly.delete(key);
+  return { eligible, rolledBackOnlyScopedKeys: rolledBackOnly };
+}
+
+function isPreferredDelegatedProjectionRecord(candidate: Subagent, current: Subagent): boolean {
+  const currentRank = remoteSubagentRank(
+    normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(current)),
+  );
+  const candidateRank = remoteSubagentRank(
+    normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(candidate)),
+  );
+  if (currentRank !== candidateRank) return candidateRank > currentRank;
+  const candidateMs = dateTimeMillis(candidate.startedAt ?? candidate.updatedAt);
+  const currentMs = dateTimeMillis(current.startedAt ?? current.updatedAt);
+  if (candidateMs !== currentMs) return candidateMs > currentMs;
+  const candidateUpdated = dateTimeMillis(candidate.updatedAt);
+  const currentUpdated = dateTimeMillis(current.updatedAt);
+  if (candidateUpdated !== currentUpdated) return candidateUpdated > currentUpdated;
+  return candidate.id >= current.id;
+}
+
+export function deriveSidebarDelegatedChildren(input: {
+  readonly parentRef: ScopedThreadRef;
+  readonly parentFresh?: boolean | undefined;
+  readonly projection: Pick<Projection, "runs" | "subagents"> | null | undefined;
+  readonly connectedChildren: ReadonlyArray<EnvironmentThreadShell>;
+  readonly connectedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
+  readonly excludedScopedKeys?: ReadonlySet<string> | undefined;
+  readonly environmentShellAuthority?: DelegatedEnvironmentShellAuthority | undefined;
+  /** True once a settled local family read backs local shells, proving missing settled local children are gone. */
+  readonly childShellsComplete?: boolean | undefined;
+  readonly environmentLabelById?: ReadonlyMap<EnvironmentId, string> | undefined;
+  readonly resolve?: M | undefined;
+}): ReadonlyArray<SidebarDelegatedChildRow> {
+  const resolve = input.resolve ?? mSource;
+  const { eligible, rolledBackOnlyScopedKeys } = partitionDelegatedProjectionSubagents(
+    input.parentRef.environmentId,
+    input.projection,
+  );
+
+  const excludedKeys = new Set<string>(
+    input.excludedScopedKeys ? normalizeExcludedDelegatedKeys(input.excludedScopedKeys) : [],
+  );
+  if (input.environmentShellAuthority !== undefined) {
+    for (const key of input.environmentShellAuthority.removedScopedKeys) {
+      excludedKeys.add(key);
+    }
+  }
+  const shellByScopedKey = new Map<string, EnvironmentThreadShell>();
+  const presentLocalShellIds = new Set<ThreadId>();
+  for (const shell of input.connectedChildren) {
+    if (shell.lineage.sideChat === true) continue;
+    const key = scopedThreadKey(scopeThreadRef(shell.environmentId, shell.id));
+    if (shell.archivedAt !== null || shell.deletedAt !== null) {
+      excludedKeys.add(key);
+      continue;
+    }
+    if (rolledBackOnlyScopedKeys.has(key) || excludedKeys.has(key)) {
+      continue;
+    }
+    if (!shellByScopedKey.has(key)) {
+      shellByScopedKey.set(key, shell);
+      if (shell.environmentId === input.parentRef.environmentId) {
+        presentLocalShellIds.add(shell.id);
+      }
+    }
+  }
+
+  const projectedByScopedKey = new Map<string, Subagent>();
+  const earliestProjectedMsByScopedKey = new Map<string, number>();
+  const priorProjectedRunIdsByScopedKey = new Map<string, Set<RunId>>();
+  const threadlessProjected: Subagent[] = [];
+  const recordEarliest = (key: string, subagent: Subagent) => {
+    const ms = dateTimeMillis(subagent.startedAt ?? subagent.updatedAt);
+    if (ms <= 0) return;
+    const existing = earliestProjectedMsByScopedKey.get(key);
+    if (existing === undefined || ms < existing) {
+      earliestProjectedMsByScopedKey.set(key, ms);
+    }
+  };
+  for (const subagent of eligible) {
+    if (subagent.childThreadId !== null) {
+      const key = scopedThreadKey(
+        scopeThreadRef(input.parentRef.environmentId, subagent.childThreadId),
+      );
+      if (excludedKeys.has(key)) continue;
+      recordEarliest(key, subagent);
+      const existing = projectedByScopedKey.get(key);
+      if (existing === undefined || isPreferredDelegatedProjectionRecord(subagent, existing)) {
+        projectedByScopedKey.set(key, subagent);
+      }
+      continue;
+    }
+    if (subagent.remoteChild !== undefined) {
+      const key = scopedThreadKey(
+        scopeThreadRef(subagent.remoteChild.environmentId, subagent.remoteChild.threadId),
+      );
+      if (excludedKeys.has(key)) continue;
+      recordEarliest(key, subagent);
+      const existing = projectedByScopedKey.get(key);
+      if (existing === undefined || isPreferredDelegatedProjectionRecord(subagent, existing)) {
+        projectedByScopedKey.set(key, subagent);
+      }
+      continue;
+    }
+    threadlessProjected.push(subagent);
+  }
+  for (const subagent of eligible) {
+    const key =
+      subagent.childThreadId !== null
+        ? scopedThreadKey(scopeThreadRef(input.parentRef.environmentId, subagent.childThreadId))
+        : subagent.remoteChild !== undefined
+          ? scopedThreadKey(
+              scopeThreadRef(subagent.remoteChild.environmentId, subagent.remoteChild.threadId),
+            )
+          : null;
+    if (key === null || projectedByScopedKey.get(key) === subagent) continue;
+    if (subagent.remoteChild?.runId === undefined && subagent.remoteResultRunId === undefined) {
+      continue;
+    }
+    let priorIds = priorProjectedRunIdsByScopedKey.get(key);
+    if (priorIds === undefined) {
+      priorIds = new Set();
+      priorProjectedRunIdsByScopedKey.set(key, priorIds);
+    }
+    if (subagent.remoteChild?.runId !== undefined) priorIds.add(subagent.remoteChild.runId);
+    if (subagent.remoteResultRunId !== undefined) priorIds.add(subagent.remoteResultRunId);
+  }
+
+  if (input.childShellsComplete === true) {
+    for (const [key, subagent] of projectedByScopedKey) {
+      if (
+        subagent.childThreadId !== null &&
+        subagent.remoteChild === undefined &&
+        !presentLocalShellIds.has(subagent.childThreadId) &&
+        !isOrchestrationV2WorkActive(
+          normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(subagent)),
+        )
+      ) {
+        projectedByScopedKey.delete(key);
+      }
+    }
+  }
+
+  if (input.environmentShellAuthority !== undefined) {
+    for (const [key, subagent] of projectedByScopedKey) {
+      const remote = subagent.remoteChild;
+      if (remote === undefined || shellByScopedKey.has(key)) continue;
+      const liveEnv = input.environmentShellAuthority.liveEnvironments.get(remote.environmentId);
+      if (liveEnv === undefined || liveEnv.presentThreadIds.has(remote.threadId)) continue;
+      const status = normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(subagent));
+      // Keep live remote launches whose shell has not arrived yet, and older settled threads that
+      // may fall behind a truncated snapshot's olderSettled cutoff.
+      if (isOrchestrationV2WorkActive(status)) continue;
+      const refMs = dateTimeMillis(
+        subagent.completedAt ?? subagent.updatedAt ?? subagent.startedAt,
+      );
+      if (
+        liveEnv.olderSettledBeforeMs !== null &&
+        (refMs === 0 || refMs < liveEnv.olderSettledBeforeMs)
+      ) {
+        continue;
+      }
+      projectedByScopedKey.delete(key);
+    }
+  }
+
+  const rows: SidebarDelegatedChildRow[] = [];
+  const buildMergedRow = (
+    key: string,
+    projected: Subagent | null,
+    shell: EnvironmentThreadShell | null,
+  ): SidebarDelegatedChildRow => {
+    const environmentId =
+      shell?.environmentId ??
+      projected?.remoteChild?.environmentId ??
+      input.parentRef.environmentId;
+    const threadId =
+      shell?.id ?? projected?.remoteChild?.threadId ?? projected?.childThreadId ?? null;
+    const isRemote = environmentId !== input.parentRef.environmentId;
+    const environmentLabel =
+      input.environmentLabelById?.get(environmentId) ??
+      nonEmptyTrimmed(projected?.remoteChild?.label) ??
+      null;
+
+    let status: OrchestrationV2TurnItemStatus;
+    let startedAt: string | null;
+    let completedAt: string | null;
+    let updatedAt: string | null;
+    let preferShell = false;
+    let shellMatchesProjectedRun = false;
+
+    const parentEnvironmentFresh =
+      input.parentFresh ??
+      (input.connectedEnvironmentIds === undefined ||
+        input.connectedEnvironmentIds.has(input.parentRef.environmentId));
+
+    if (projected === null && shell !== null) {
+      preferShell = true;
+      const shellFresh = isConnectedDelegatedShellFresh(shell, input.connectedEnvironmentIds);
+      const rawStatus = connectedDelegatedChildStatus(shell);
+      const suppressedOfflineActive = !shellFresh && isOrchestrationV2WorkActive(rawStatus);
+      status = suppressedOfflineActive ? "idle" : rawStatus;
+      const active = isOrchestrationV2WorkActive(status);
+      if (suppressedOfflineActive || status === "pending") {
+        startedAt = null;
+        completedAt = null;
+      } else if (active) {
+        startedAt =
+          shell.runtime?.activityStartedAt ??
+          (shell.source.activeRunId !== null &&
+          shell.source.activeRunId === shell.source.latestRunId
+            ? (shell.latestRun?.startedAt ?? null)
+            : null);
+        completedAt = null;
+      } else {
+        startedAt = shell.latestRun?.startedAt ?? shell.createdAt;
+        completedAt = shell.latestRun?.completedAt ?? null;
+      }
+      updatedAt = shell.updatedAt;
+    } else if (projected !== null && shell === null) {
+      const rawStatus = normalizeSubagentStatus(orchestrationV2SubagentDisplayStatus(projected));
+      const suppressedOfflineActive =
+        !parentEnvironmentFresh && isOrchestrationV2WorkActive(rawStatus);
+      status = suppressedOfflineActive ? "idle" : rawStatus;
+      const active = isOrchestrationV2WorkActive(status);
+      startedAt =
+        suppressedOfflineActive || status === "pending"
+          ? null
+          : projected.startedAt === null
+            ? null
+            : DateTime.formatIso(projected.startedAt);
+      completedAt =
+        suppressedOfflineActive || active
+          ? null
+          : projected.completedAt === null
+            ? null
+            : DateTime.formatIso(projected.completedAt);
+      updatedAt = DateTime.formatIso(projected.updatedAt);
+    } else {
+      const subagent = projected!;
+      const connected = shell!;
+      const shellFresh = isConnectedDelegatedShellFresh(connected, input.connectedEnvironmentIds);
+      const projectedStatus = normalizeSubagentStatus(
+        orchestrationV2SubagentDisplayStatus(subagent),
+      );
+      const projectedActive = isOrchestrationV2WorkActive(projectedStatus);
+      const projectedRefMs = dateTimeMillis(
+        subagent.completedAt ?? subagent.updatedAt ?? subagent.startedAt,
+      );
+      const projectedDispatchMs = dateTimeMillis(subagent.startedAt ?? subagent.updatedAt);
+      const shellStatus = connectedDelegatedChildStatus(connected);
+      const shellActive = isOrchestrationV2WorkActive(shellStatus);
+      const shellActiveMs = Math.max(
+        dateTimeMillis(connected.source.activityRunStartedAt),
+        dateTimeMillis(connected.source.latestRunRequestedAt),
+        dateTimeMillis(connected.source.latestRunStartedAt),
+      );
+      const shellLatestRunMs = Math.max(
+        dateTimeMillis(connected.source.latestRunRequestedAt),
+        dateTimeMillis(connected.source.latestRunStartedAt),
+      );
+      const projectedRunIds = new Set<RunId>();
+      if (subagent.remoteChild?.runId !== undefined)
+        projectedRunIds.add(subagent.remoteChild.runId);
+      if (subagent.remoteResultRunId !== undefined) projectedRunIds.add(subagent.remoteResultRunId);
+      const hasProjectedRunId = projectedRunIds.size > 0;
+      const priorProjectedRunIds = priorProjectedRunIdsByScopedKey.get(key);
+      const shellActiveMatchesProjectedRun =
+        connected.source.activeRunId !== null && projectedRunIds.has(connected.source.activeRunId);
+      const shellLatestMatchesProjectedRun =
+        connected.source.latestRunId !== null && projectedRunIds.has(connected.source.latestRunId);
+      const shellLatestIsKnownPriorRun =
+        connected.source.latestRunId !== null &&
+        (priorProjectedRunIds?.has(connected.source.latestRunId) ?? false);
+      const shellActiveIsKnownPriorRun =
+        connected.source.activeRunId !== null &&
+        (priorProjectedRunIds?.has(connected.source.activeRunId) ?? false);
+      const shellIsTerminallySettled =
+        !shellActive &&
+        connected.source.latestRunCompletedAt != null &&
+        isTerminalSubagentStatus(shellStatus);
+      const shellSettledSameRemoteRun =
+        shellFresh && shellIsTerminallySettled && shellLatestMatchesProjectedRun;
+      // An active/pending delegation with a run identity (or cross-machine/pending status) requires
+      // a matching run ID to settle from the shell, preventing fast remote clocks on an earlier run
+      // from flipping a newly queued follow-up to completed.
+      const canSettleViaTimestampFallback =
+        !projectedActive || (!hasProjectedRunId && projectedStatus !== "pending" && !isRemote);
+      const shellHasNewerSettledRun =
+        shellFresh &&
+        shellIsTerminallySettled &&
+        !shellLatestMatchesProjectedRun &&
+        !shellLatestIsKnownPriorRun &&
+        canSettleViaTimestampFallback &&
+        shellLatestRunMs > 0 &&
+        shellLatestRunMs > projectedRefMs;
+
+      // Never let a lagging shell flip a terminal same-run projection back to running (even with
+      // cross-machine clock skew), nor let an older running run bleed into a queued follow-up.
+      const shellRunsOlderActiveThanFollowUp =
+        shellActiveIsKnownPriorRun ||
+        (hasProjectedRunId &&
+          connected.source.activeRunId !== null &&
+          !shellActiveMatchesProjectedRun &&
+          (projectedStatus === "pending" ||
+            (shellActiveMs > 0 &&
+              projectedDispatchMs > 0 &&
+              shellActiveMs < projectedDispatchMs))) ||
+        (projectedStatus === "pending" &&
+          subagent.startedAt === null &&
+          !shellActiveMatchesProjectedRun &&
+          shellActiveMs > 0 &&
+          projectedDispatchMs > 0 &&
+          shellActiveMs < projectedDispatchMs);
+
+      const shellActiveCanOverride =
+        shellFresh &&
+        shellActive &&
+        (projectedActive
+          ? !parentEnvironmentFresh || !shellRunsOlderActiveThanFollowUp
+          : !shellActiveMatchesProjectedRun &&
+            !shellLatestMatchesProjectedRun &&
+            !shellActiveIsKnownPriorRun &&
+            (shellActiveMs === 0 || shellActiveMs > projectedRefMs));
+
+      if (shellActiveCanOverride) {
+        preferShell = true;
+        shellMatchesProjectedRun =
+          shellActiveMatchesProjectedRun ||
+          (parentEnvironmentFresh && !hasProjectedRunId && projectedActive);
+        status = shellStatus;
+        if (shellStatus === "pending") {
+          startedAt = null;
+        } else {
+          startedAt =
+            connected.runtime?.activityStartedAt ??
+            (connected.source.activeRunId !== null &&
+            connected.source.activeRunId === connected.source.latestRunId
+              ? (connected.latestRun?.startedAt ?? null)
+              : null) ??
+            (shellMatchesProjectedRun && subagent.startedAt !== null
+              ? DateTime.formatIso(subagent.startedAt)
+              : null);
+        }
+        completedAt = null;
+        updatedAt = connected.updatedAt;
+      } else if (shellSettledSameRemoteRun || shellHasNewerSettledRun) {
+        preferShell = true;
+        shellMatchesProjectedRun = shellSettledSameRemoteRun;
+        status = shellStatus;
+        startedAt =
+          connected.latestRun?.startedAt ??
+          (shellSettledSameRemoteRun && subagent.startedAt !== null
+            ? DateTime.formatIso(subagent.startedAt)
+            : null);
+        completedAt =
+          connected.latestRun?.completedAt ??
+          (shellSettledSameRemoteRun && subagent.completedAt !== null
+            ? DateTime.formatIso(subagent.completedAt)
+            : null);
+        updatedAt = connected.updatedAt;
+      } else if ((!shellFresh || !parentEnvironmentFresh) && projectedActive) {
+        status = "idle";
+        startedAt = null;
+        completedAt = null;
+        updatedAt = DateTime.formatIso(subagent.updatedAt);
+      } else {
+        status = projectedStatus;
+        startedAt =
+          projectedStatus === "pending"
+            ? null
+            : subagent.startedAt === null
+              ? null
+              : DateTime.formatIso(subagent.startedAt);
+        completedAt = projectedActive
+          ? null
+          : subagent.completedAt === null
+            ? null
+            : DateTime.formatIso(subagent.completedAt);
+        updatedAt = DateTime.formatIso(subagent.updatedAt);
+      }
+    }
+
+    const active = isOrchestrationV2WorkActive(status);
+    const shellRepresentsNewerRun =
+      projected === null || (preferShell && !shellMatchesProjectedRun);
+    const providerInstanceId = shellRepresentsNewerRun
+      ? (shell?.runtime?.providerInstanceId ??
+        shell?.modelSelection.instanceId ??
+        shell?.providerInstanceId ??
+        projected?.modelSelection?.instanceId ??
+        projected?.providerInstanceId ??
+        null)
+      : (projected?.modelSelection?.instanceId ??
+        projected?.providerInstanceId ??
+        shell?.runtime?.providerInstanceId ??
+        shell?.modelSelection.instanceId ??
+        shell?.providerInstanceId ??
+        null);
+    const modelSlug = shellRepresentsNewerRun
+      ? (nonEmptyTrimmed(shell?.modelSelection.model) ??
+        nonEmptyTrimmed(projected?.executedModel) ??
+        nonEmptyTrimmed(projected?.modelSelection?.model) ??
+        nonEmptyTrimmed(projected?.model))
+      : (nonEmptyTrimmed(projected?.executedModel) ??
+        nonEmptyTrimmed(projected?.modelSelection?.model) ??
+        nonEmptyTrimmed(shell?.modelSelection.model) ??
+        nonEmptyTrimmed(projected?.model));
+
+    const rawTitle =
+      nonEmptyTrimmed(shell?.title) ??
+      nonEmptyTrimmed(projected?.title) ??
+      nonEmptyTrimmed(projected?.remoteChild?.title) ??
+      (projected && projected.prompt.trim().length > 0 ? promptTitle(projected.prompt) : null) ??
+      resolve(msg("Subagent"));
+
+    const shellCreatedMs = shell === null ? 0 : parseIsoEpochMs(shell.createdAt);
+    const projectedFirstMs =
+      earliestProjectedMsByScopedKey.get(key) ??
+      (projected === null ? 0 : dateTimeMillis(projected.startedAt ?? projected.updatedAt));
+    const sortTimeMs =
+      shellCreatedMs > 0 && projectedFirstMs > 0
+        ? Math.min(shellCreatedMs, projectedFirstMs)
+        : shellCreatedMs || projectedFirstMs;
+
+    return {
+      key,
+      environmentId,
+      threadId,
+      isRemote,
+      environmentLabel,
+      title: formatSubagentDisplayTitle(rawTitle),
+      providerInstanceId,
+      modelSlug,
+      status,
+      statusTone: resolveDelegatedChildStatusTone(status),
+      active,
+      startedAt,
+      completedAt,
+      updatedAt,
+      sortTimeMs,
+      remoteChild:
+        isRemote && threadId !== null
+          ? {
+              environmentId,
+              threadId,
+              label: environmentLabel ?? projected?.remoteChild?.label ?? "",
+            }
+          : null,
+      subagentId: projected?.id ?? null,
+    };
+  };
+
+  const mergedKeys = new Set<string>([...projectedByScopedKey.keys(), ...shellByScopedKey.keys()]);
+  for (const key of mergedKeys) {
+    rows.push(
+      buildMergedRow(key, projectedByScopedKey.get(key) ?? null, shellByScopedKey.get(key) ?? null),
+    );
+  }
+  for (const projected of threadlessProjected) {
+    rows.push(buildMergedRow(`subagent:${projected.id}`, projected, null));
+  }
+
+  return copySorted(rows, (left, right) => {
+    if (left.sortTimeMs !== right.sortTimeMs) return left.sortTimeMs - right.sortTimeMs;
+    return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
+  });
 }
