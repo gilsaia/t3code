@@ -1,0 +1,103 @@
+name: Custom Web Release
+
+on:
+  push:
+    branches:
+      - "custom/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-web-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    name: Build & Publish Custom Web Bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 1
+
+      - name: Setup Vite+ and web dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: "--filter @t3tools/web..."
+
+      - name: Build @t3tools/web
+        run: |
+          cd apps/web
+          vp build
+          test -f dist/index.html
+
+      - name: Package dist bundle and checksums
+        id: pkg
+        run: |
+          mkdir -p release-assets
+          (cd apps/web/dist && zip -qr "$GITHUB_WORKSPACE/release-assets/t3-custom-web.zip" .)
+          PKG_VERSION="$(jq -r '.version' apps/web/package.json)"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          jq -n \
+            --arg commit "$GITHUB_SHA" \
+            --arg shortCommit "${GITHUB_SHA:0:8}" \
+            --arg branch "$GITHUB_REF_NAME" \
+            --arg builtAt "$BUILT_AT" \
+            --arg packageVersion "$PKG_VERSION" \
+            '{commit: $commit, shortCommit: $shortCommit, branch: $branch, builtAt: $builtAt, packageVersion: $packageVersion}' \
+            > release-assets/version.json
+          if [ -f scripts/sync-t3-custom-frontend.ps1 ]; then
+            cp scripts/sync-t3-custom-frontend.ps1 release-assets/sync-t3-custom-frontend.ps1
+          fi
+          (cd release-assets && sha256sum t3-custom-web.zip version.json > SHA256SUMS)
+          cat release-assets/SHA256SUMS
+          echo "short_sha=${GITHUB_SHA:0:8}" >> "$GITHUB_OUTPUT"
+          echo "built_at=$BUILT_AT" >> "$GITHUB_OUTPUT"
+          echo "pkg_version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Publish rolling release (custom-web-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="custom-web-latest"
+          NOTES=$(cat <<EOF
+          Rolling custom web frontend bundle for T3 Code Desktop (\`View → Use Custom Frontend…\`).
+
+          - **Branch**: \`${GITHUB_REF_NAME}\`
+          - **Commit**: \`${GITHUB_SHA}\`
+          - **Base package version**: \`${{ steps.pkg.outputs.pkg_version }}\`
+          - **Built at**: \`${{ steps.pkg.outputs.built_at }}\`
+
+          ### Windows Hot-Update
+          Download \`sync-t3-custom-frontend.ps1\` and run:
+          \`\`\`powershell
+          powershell -ExecutionPolicy Bypass -File .\sync-t3-custom-frontend.ps1 -InstallScheduledTask
+          \`\`\`
+          Then point T3 Desktop (\`Ctrl+K\` → Custom frontend → Configure) to \`%USERPROFILE%\.t3-custom-frontend\dist\`.
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "Custom Web Frontend (${{ steps.pkg.outputs.short_sha }})" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA"
+            gh release upload "$TAG" \
+              release-assets/t3-custom-web.zip \
+              release-assets/SHA256SUMS \
+              release-assets/version.json \
+              release-assets/sync-t3-custom-frontend.ps1 \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-assets/t3-custom-web.zip \
+              release-assets/SHA256SUMS \
+              release-assets/version.json \
+              release-assets/sync-t3-custom-frontend.ps1 \
+              --title "Custom Web Frontend (${{ steps.pkg.outputs.short_sha }})" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA"
+          fi
