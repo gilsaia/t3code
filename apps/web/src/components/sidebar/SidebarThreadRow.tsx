@@ -1647,6 +1647,21 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     />
   );
   const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
+  const canToggleDelegated = Boolean(props.canExpandDelegated && !props.preview);
+  const delegatedExpanded = Boolean(props.delegatedExpanded && !props.preview);
+  const handleToggleDelegatedClick = (event: ReactMouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    props.onToggleDelegated?.(threadKey, delegatedExpanded);
+  };
+  const handleToggleDelegatedKeyDown = (event: ReactKeyboardEvent) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.stopPropagation();
+    }
+  };
+  const handleCollapseDelegated = () => {
+    props.onToggleDelegated?.(threadKey, true);
+  };
   const runningSubagents = thread.runningSubagentCount ?? 0;
   const subagentsLabel = gt`${plural(
     { count: runningSubagents },
@@ -1657,20 +1672,55 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   )}`;
   const subagentsBadge =
     runningSubagents > 0 ? (
-      <SharedTooltipTrigger
-        render={
-          <span
-            role="img"
-            aria-label={subagentsLabel}
-            className="inline-flex shrink-0 items-center gap-1 text-secondary-label text-xs"
-          />
-        }
-        side="top"
-        label={subagentsLabel}
-      >
-        <BotIcon aria-hidden className="size-3.5 shrink-0 text-icon-muted" />
-        {runningSubagents}
-      </SharedTooltipTrigger>
+      canToggleDelegated ? (
+        <SharedTooltipTrigger
+          render={
+            <button
+              type="button"
+              data-testid={`sidebar-subagents-badge-${thread.id}`}
+              aria-expanded={delegatedExpanded}
+              aria-label={subagentsLabel}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={handleToggleDelegatedClick}
+              onDoubleClick={(event) => event.stopPropagation()}
+              onKeyDown={handleToggleDelegatedKeyDown}
+              className={cn(
+                "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 -mx-1 text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                delegatedExpanded
+                  ? "bg-sidebar-row-hover/60 text-sidebar-foreground"
+                  : "text-secondary-label hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+              )}
+            />
+          }
+          side="top"
+          label={
+            <span className="flex flex-col gap-0.5 text-left">
+              <span>{subagentsLabel}</span>
+              <span className="text-2xs text-muted-foreground">
+                {delegatedExpanded ? <T>Click to collapse</T> : <T>Click to expand</T>}
+              </span>
+            </span>
+          }
+        >
+          <BotIcon aria-hidden className="size-3.5 shrink-0 text-icon-muted" />
+          {runningSubagents}
+        </SharedTooltipTrigger>
+      ) : (
+        <SharedTooltipTrigger
+          render={
+            <span
+              role="img"
+              aria-label={subagentsLabel}
+              className="inline-flex shrink-0 items-center gap-1 text-secondary-label text-xs"
+            />
+          }
+          side="top"
+          label={subagentsLabel}
+        >
+          <BotIcon aria-hidden className="size-3.5 shrink-0 text-icon-muted" />
+          {runningSubagents}
+        </SharedTooltipTrigger>
+      )
     ) : null;
   // The status takes the time's place, wherever the layout puts the time.
   const statusNode = pendingSync ? (
@@ -1906,46 +1956,43 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     reservesWrappedTitle: titleWraps && !titleGrows,
   })}rem`;
   const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
-  const delegatedExpanded = Boolean(props.delegatedExpanded && !props.preview);
-  const delegatedToggleButton =
-    props.canExpandDelegated && !props.preview ? (
-      <SharedTooltipTrigger
-        side="top"
-        label={delegatedExpanded ? gt`Hide delegated agents` : gt`Show delegated agents`}
-        render={
-          <button
-            type="button"
-            data-testid={`sidebar-delegated-toggle-${thread.id}`}
-            aria-expanded={delegatedExpanded}
-            aria-label={delegatedExpanded ? gt`Hide delegated agents` : gt`Show delegated agents`}
-            onPointerDown={(event) => event.stopPropagation()}
-            onClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              props.onToggleDelegated?.(threadKey, delegatedExpanded);
-            }}
-            onDoubleClick={(event) => event.stopPropagation()}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" || event.key === " ") {
-                event.stopPropagation();
-              }
-            }}
-            className={cn(
-              "inline-flex h-5 shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 text-2xs font-medium tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-              props.hasActiveDelegated
-                ? "text-info-foreground hover:bg-sidebar-row-hover"
-                : "text-secondary-label hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
-            )}
-          />
-        }
-      >
-        <ChevronRightIcon
-          aria-hidden
-          className={cn("size-3 shrink-0", delegatedExpanded && "rotate-90")}
+  const hideDelegatedLabel = gt`Hide delegated agents`;
+  const showDelegatedLabel = gt`Show delegated agents`;
+  const delegatedToggleButton = canToggleDelegated ? (
+    <SharedTooltipTrigger
+      side="top"
+      label={delegatedExpanded ? hideDelegatedLabel : showDelegatedLabel}
+      render={
+        <button
+          type="button"
+          data-testid={`sidebar-delegated-toggle-${thread.id}`}
+          aria-expanded={delegatedExpanded}
+          aria-label={delegatedExpanded ? hideDelegatedLabel : showDelegatedLabel}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={handleToggleDelegatedClick}
+          onDoubleClick={(event) => event.stopPropagation()}
+          onKeyDown={handleToggleDelegatedKeyDown}
+          className={cn(
+            "inline-flex h-5 shrink-0 cursor-pointer items-center gap-0.5 rounded-full border px-1.5 text-2xs font-medium tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+            delegatedExpanded
+              ? props.hasActiveDelegated
+                ? "border-info/35 bg-info/10 text-info-foreground hover:bg-info/15"
+                : "border-sidebar-border/80 bg-sidebar-row-hover/60 text-sidebar-foreground hover:bg-sidebar-row-hover"
+              : props.hasActiveDelegated
+                ? "border-info/30 bg-info/5 text-info-foreground hover:bg-info/15"
+                : "border-sidebar-border/60 bg-transparent text-secondary-label hover:border-sidebar-border hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+          )}
         />
-        {(props.delegatedBadgeCount ?? 0) > 0 ? <span>{props.delegatedBadgeCount}</span> : null}
-      </SharedTooltipTrigger>
-    ) : null;
+      }
+    >
+      <ChevronRightIcon
+        aria-hidden
+        className={cn("size-3 shrink-0 transition-transform", delegatedExpanded && "rotate-90")}
+      />
+      <BotIcon aria-hidden className="size-3 shrink-0 opacity-80" />
+      {(props.delegatedBadgeCount ?? 0) > 0 ? <span>{props.delegatedBadgeCount}</span> : null}
+    </SharedTooltipTrigger>
+  ) : null;
   const delegatedTreeNode =
     delegatedExpanded &&
     props.environmentLabelById !== undefined &&
@@ -1966,6 +2013,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         providerEntriesByEnvironment={props.providerEntriesByEnvironment}
         onOpenLocalThread={onThreadActivate}
         onBeforeNavigate={props.onBeforeDelegatedNavigate}
+        onCollapse={props.onToggleDelegated ? handleCollapseDelegated : undefined}
         onDelegatedLayoutChange={props.onDelegatedLayoutChange}
       />
     ) : null;
@@ -2096,6 +2144,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             )}
             {outline && shows("projectIcon") ? projectFavicon : null}
             {draftIndicator}
+            {delegatedToggleButton}
             {title}
             {outline ? (
               // The title keeps most of the line: a long machine name truncates first.
@@ -2109,7 +2158,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
             {multiline || !shows("issues") ? null : issueBadge}
-            {delegatedToggleButton}
             {isRegeneratingTitle ? (
               <span role="status" className="sr-only">
                 <T>Regenerating title</T>
@@ -2335,13 +2383,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             >
               {draftIndicator}
               {renderLine("top", topTokens.slice(0, leadingTopTokens))}
+              {delegatedToggleButton}
               {/* Left of the status slot, the pin would slide when hover swaps the
                   label for the wider row controls. */}
               {pinIndicator}
               {hostPressureIcon}
               {renderLine("top", topTokens.slice(leadingTopTokens))}
             </div>
-            {delegatedToggleButton}
             {sortable?.isDragging ? (
               dragDestination
             ) : (

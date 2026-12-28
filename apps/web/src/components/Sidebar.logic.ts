@@ -4,6 +4,10 @@ import {
   resolveThreadWorkingStartedAt,
 } from "@t3tools/client-runtime/state/models";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
+import {
+  SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES,
+  updateSidebarDelegatedToggleMap,
+} from "@t3tools/client-runtime/state/thread-subagents";
 import { type ThreadListSection } from "@t3tools/client-runtime/state/thread-list";
 import {
   hasUnseenCompletion,
@@ -1507,4 +1511,231 @@ export function sortScopedProjectsForSidebar<
       left.environmentId.localeCompare(right.environmentId) ||
       left.id.localeCompare(right.id),
   );
+}
+
+export const DELEGATED_TOGGLE_STORAGE_PREFIX = "t3code:sidebar:delegated-toggle:";
+
+export type DelegatedToggleStorage = Pick<
+  Storage,
+  "length" | "key" | "getItem" | "setItem" | "removeItem"
+>;
+
+interface PersistedDelegatedToggleRecord {
+  readonly expanded: boolean;
+  readonly updatedAt: number;
+}
+
+let lastDelegatedToggleWriteMs = 0;
+
+function resolveDelegatedToggleWriteTimestamp(nowMs?: number): number {
+  if (nowMs !== undefined) return nowMs;
+  const now = Date.now();
+  lastDelegatedToggleWriteMs =
+    now > lastDelegatedToggleWriteMs ? now : lastDelegatedToggleWriteMs + 1;
+  return lastDelegatedToggleWriteMs;
+}
+
+function resolveDelegatedToggleStorage(
+  storage?: DelegatedToggleStorage | null,
+): DelegatedToggleStorage | null {
+  if (storage !== undefined) return storage;
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function parseDelegatedToggleRecord(raw: string | null): PersistedDelegatedToggleRecord | null {
+  if (raw === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as { readonly expanded?: unknown; readonly updatedAt?: unknown };
+    if (typeof record.expanded !== "boolean") return null;
+    const updatedAt =
+      typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt)
+        ? record.updatedAt
+        : 0;
+    return { expanded: record.expanded, updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+export function readPersistedDelegatedToggles(
+  storage?: DelegatedToggleStorage | null,
+  maxEntries = SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES,
+): ReadonlyMap<string, boolean> {
+  const cap = Math.max(0, Math.floor(maxEntries));
+  const target = resolveDelegatedToggleStorage(storage);
+  if (!target || cap === 0) return new Map();
+
+  const records: Array<{
+    readonly parentKey: string;
+    readonly expanded: boolean;
+    readonly updatedAt: number;
+    readonly index: number;
+  }> = [];
+  try {
+    const count = target.length;
+    for (let index = 0; index < count; index += 1) {
+      const storageKey = target.key(index);
+      if (storageKey === null || !storageKey.startsWith(DELEGATED_TOGGLE_STORAGE_PREFIX)) continue;
+      const parentKey = storageKey.slice(DELEGATED_TOGGLE_STORAGE_PREFIX.length);
+      if (parentKey.length === 0) continue;
+      const parsed = parseDelegatedToggleRecord(target.getItem(storageKey));
+      if (parsed === null) continue;
+      records.push({
+        parentKey,
+        expanded: parsed.expanded,
+        updatedAt: parsed.updatedAt,
+        index,
+      });
+    }
+  } catch {
+    return new Map();
+  }
+
+  records.sort(
+    (left, right) =>
+      left.updatedAt - right.updatedAt ||
+      left.index - right.index ||
+      left.parentKey.localeCompare(right.parentKey),
+  );
+  const kept = records.length > cap ? records.slice(records.length - cap) : records;
+  const result = new Map<string, boolean>();
+  for (const record of kept) {
+    result.set(record.parentKey, record.expanded);
+  }
+  return result;
+}
+
+function countPrefixedDelegatedToggleKeys(storage: DelegatedToggleStorage): number {
+  let total = 0;
+  const count = storage.length;
+  for (let index = 0; index < count; index += 1) {
+    const storageKey = storage.key(index);
+    if (storageKey !== null && storageKey.startsWith(DELEGATED_TOGGLE_STORAGE_PREFIX)) {
+      total += 1;
+    }
+  }
+  return total;
+}
+
+function pruneExcessDelegatedToggleKeys(
+  storage: DelegatedToggleStorage,
+  keepStorageKey: string,
+  maxEntries: number,
+): void {
+  const candidates: Array<{
+    readonly storageKey: string;
+    readonly updatedAt: number;
+    readonly rawValue: string | null;
+  }> = [];
+  let totalPrefixed = 0;
+  try {
+    const count = storage.length;
+    for (let index = 0; index < count; index += 1) {
+      const storageKey = storage.key(index);
+      if (storageKey === null || !storageKey.startsWith(DELEGATED_TOGGLE_STORAGE_PREFIX)) continue;
+      totalPrefixed += 1;
+      if (storageKey === keepStorageKey) continue;
+      const rawValue = storage.getItem(storageKey);
+      const parsed = parseDelegatedToggleRecord(rawValue);
+      candidates.push({
+        storageKey,
+        updatedAt: parsed ? parsed.updatedAt : Number.NEGATIVE_INFINITY,
+        rawValue,
+      });
+    }
+    if (totalPrefixed <= maxEntries) return;
+    candidates.sort(
+      (left, right) =>
+        left.updatedAt - right.updatedAt || left.storageKey.localeCompare(right.storageKey),
+    );
+    for (const entry of candidates) {
+      if (countPrefixedDelegatedToggleKeys(storage) <= maxEntries) break;
+      const liveRaw = storage.getItem(entry.storageKey);
+      if (liveRaw === null || liveRaw !== entry.rawValue) continue;
+      storage.removeItem(entry.storageKey);
+    }
+  } catch {
+    // Ignore storage iteration/removal failures during best-effort pruning.
+  }
+}
+
+export function writePersistedDelegatedToggle(input: {
+  readonly parentKey: string;
+  readonly expanded: boolean;
+  readonly storage?: DelegatedToggleStorage | null | undefined;
+  readonly maxEntries?: number | undefined;
+  readonly nowMs?: number | undefined;
+}): boolean {
+  const cap = Math.max(0, Math.floor(input.maxEntries ?? SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES));
+  const target = resolveDelegatedToggleStorage(input.storage);
+  if (!target || cap === 0 || input.parentKey.length === 0) return false;
+
+  const storageKey = `${DELEGATED_TOGGLE_STORAGE_PREFIX}${input.parentKey}`;
+  const updatedAt = resolveDelegatedToggleWriteTimestamp(input.nowMs);
+  try {
+    target.setItem(storageKey, JSON.stringify({ expanded: input.expanded, updatedAt }));
+  } catch {
+    // Ignore storage quota / private-mode errors; in-memory state still updates.
+    return false;
+  }
+  pruneExcessDelegatedToggleKeys(target, storageKey, cap);
+  return true;
+}
+
+export function applyDelegatedToggleStorageEvent(input: {
+  readonly current: ReadonlyMap<string, boolean>;
+  readonly key: string | null;
+  readonly newValue: string | null;
+  readonly storage?: DelegatedToggleStorage | null | undefined;
+  readonly unsavedKeys?: ReadonlySet<string> | undefined;
+  readonly maxEntries?: number | undefined;
+}): ReadonlyMap<string, boolean> {
+  const maxEntries = input.maxEntries ?? SIDEBAR_DELEGATED_TOGGLE_MAX_ENTRIES;
+  const target = resolveDelegatedToggleStorage(input.storage);
+  if (input.key === null) {
+    let next: ReadonlyMap<string, boolean> = target
+      ? readPersistedDelegatedToggles(target, maxEntries)
+      : new Map();
+    if (input.unsavedKeys && input.unsavedKeys.size > 0) {
+      for (const [parentKey, expanded] of input.current) {
+        if (input.unsavedKeys.has(parentKey)) {
+          next = updateSidebarDelegatedToggleMap(next, parentKey, expanded, maxEntries);
+        }
+      }
+    }
+    if (next.size === 0 && input.current.size === 0) return input.current;
+    return next;
+  }
+  if (!input.key.startsWith(DELEGATED_TOGGLE_STORAGE_PREFIX)) {
+    return input.current;
+  }
+  const parentKey = input.key.slice(DELEGATED_TOGGLE_STORAGE_PREFIX.length);
+  if (parentKey.length === 0) return input.current;
+  if (input.unsavedKeys?.has(parentKey)) {
+    return input.current;
+  }
+  let effectiveRaw = input.newValue;
+  if (target) {
+    try {
+      effectiveRaw = target.getItem(input.key);
+    } catch {
+      effectiveRaw = input.newValue;
+    }
+  }
+  if (effectiveRaw === null) {
+    if (!input.current.has(parentKey)) return input.current;
+    const next = new Map(input.current);
+    next.delete(parentKey);
+    return next;
+  }
+  const record = parseDelegatedToggleRecord(effectiveRaw);
+  if (record === null) return input.current;
+  return updateSidebarDelegatedToggleMap(input.current, parentKey, record.expanded, maxEntries);
 }

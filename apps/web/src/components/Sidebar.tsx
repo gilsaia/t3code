@@ -90,6 +90,7 @@ import {
   resolveParentDelegatedPresentation,
   updateKnownDelegatedSnapshot,
   updateRenderedDelegatedLayout,
+  updateSidebarDelegatedToggleMap,
   type AuthoritativeDelegatedSnapshot,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
@@ -223,6 +224,8 @@ import {
 import { closeThreadPopout, isThreadPoppedOut, threadPopoutsSupported } from "../threadPopoutStore";
 import { popOutThread } from "../threadPopoutActions";
 import {
+  DELEGATED_TOGGLE_STORAGE_PREFIX,
+  applyDelegatedToggleStorageEvent,
   applySidebarThreadDrop,
   groupSidebarThreadsByProject,
   sidebarFolderExpansionKeys,
@@ -234,6 +237,7 @@ import {
   orderItemsByPreferredIds,
   planSidebarGroupMove,
   planSidebarThreadDrop,
+  readPersistedDelegatedToggles,
   resolveAdjacentThreadId,
   resolveSidebarSweepKeys,
   resolveSidebarDropTarget,
@@ -247,6 +251,7 @@ import {
   useSnoozeWakeClock,
   threadShortcutContext,
   useThreadJumpHintsVisible,
+  writePersistedDelegatedToggle,
   type SidebarListItem,
   type SidebarSection,
 } from "./Sidebar.logic";
@@ -1313,8 +1318,27 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   const connectedEnvironmentIdSet = new Set(allConnectedEnvironmentIds);
   const [delegatedToggleByKey, setDelegatedToggleByKey] = useState<ReadonlyMap<string, boolean>>(
-    () => new Map(),
+    () => readPersistedDelegatedToggles(),
   );
+  const unsavedDelegatedToggleKeysRef = useRef<Set<string>>(new Set());
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs per-parent delegated collapse overrides updated in other browser tabs
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== null && !event.key.startsWith(DELEGATED_TOGGLE_STORAGE_PREFIX)) return;
+      setDelegatedToggleByKey((current) =>
+        applyDelegatedToggleStorageEvent({
+          current,
+          key: event.key,
+          newValue: event.newValue,
+          unsavedKeys: unsavedDelegatedToggleKeysRef.current,
+        }),
+      );
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, []);
   const [knownDelegatedByKey, setKnownDelegatedByKey] = useState<
     ReadonlyMap<string, AuthoritativeDelegatedSnapshot>
   >(() => new Map());
@@ -1323,11 +1347,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   >(() => new Map());
   const handleToggleDelegated = useStableCallback(
     (parentKey: string, currentlyExpanded: boolean) => {
-      setDelegatedToggleByKey((current) => {
-        const next = new Map(current);
-        next.set(parentKey, !currentlyExpanded);
-        return next;
+      const nextExpanded = !currentlyExpanded;
+      const persisted = writePersistedDelegatedToggle({
+        parentKey,
+        expanded: nextExpanded,
       });
+      if (persisted) {
+        unsavedDelegatedToggleKeysRef.current.delete(parentKey);
+      } else {
+        unsavedDelegatedToggleKeysRef.current.add(parentKey);
+      }
+      setDelegatedToggleByKey((current) =>
+        updateSidebarDelegatedToggleMap(current, parentKey, nextExpanded),
+      );
     },
   );
   const handleDelegatedLayoutChange = useStableCallback(

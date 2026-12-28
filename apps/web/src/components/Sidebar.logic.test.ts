@@ -13,6 +13,9 @@ import {
   shouldRecedeThreadListRow,
 } from "@t3tools/client-runtime/state/thread-status";
 import {
+  DELEGATED_TOGGLE_STORAGE_PREFIX,
+  applyDelegatedToggleStorageEvent,
+  readPersistedDelegatedToggles,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
   deleteSelectedThreadEntries,
@@ -28,13 +31,16 @@ import {
   resolveSidebarReorderableThreadKeys,
   sortPinnedThreadsForSidebar,
   shouldNavigateAfterThreadPark,
+  type DelegatedToggleStorage,
   type SidebarListItem,
   type SidebarListMarker,
   type SidebarSection,
   resolveSidebarDropVerb,
   groupSidebarThreadsByProject,
   withoutRemovedCheckout,
+  writePersistedDelegatedToggle,
 } from "./Sidebar.logic";
+import { updateSidebarDelegatedToggleMap } from "@t3tools/client-runtime/state/thread-subagents";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   activeThreadSortKey,
@@ -1096,5 +1102,293 @@ describe("applySidebarThreadDrop", () => {
         (thread) => thread.id,
       ),
     ).toEqual(["b1", "a2"]);
+  });
+});
+
+describe("persisted delegated toggle state", () => {
+  const createMemoryStorage = (): {
+    readonly store: Map<string, string>;
+    readonly storage: DelegatedToggleStorage;
+  } => {
+    const store = new Map<string, string>();
+    return {
+      store,
+      storage: {
+        get length() {
+          return store.size;
+        },
+        key: (index) => [...store.keys()][index] ?? null,
+        getItem: (key) => store.get(key) ?? null,
+        setItem: (key, value) => {
+          store.set(key, value);
+        },
+        removeItem: (key) => {
+          store.delete(key);
+        },
+      },
+    };
+  };
+
+  it("isolates per-parent keys, prunes oldest entries above cap, and ignores unrelated or corrupt entries", () => {
+    const { store, storage } = createMemoryStorage();
+    store.set("unrelated:key", "keep-me");
+    store.set(`${DELEGATED_TOGGLE_STORAGE_PREFIX}corrupt`, "{not-valid-json");
+
+    expect(
+      writePersistedDelegatedToggle({
+        parentKey: "env:t1",
+        expanded: false,
+        storage,
+        maxEntries: 2,
+        nowMs: 100,
+      }),
+    ).toBe(true);
+    expect(
+      writePersistedDelegatedToggle({
+        parentKey: "env:t2",
+        expanded: true,
+        storage,
+        maxEntries: 2,
+        nowMs: 200,
+      }),
+    ).toBe(true);
+    expect(
+      writePersistedDelegatedToggle({
+        parentKey: "env:t3",
+        expanded: false,
+        storage,
+        maxEntries: 2,
+        nowMs: 300,
+      }),
+    ).toBe(true);
+
+    expect([...readPersistedDelegatedToggles(storage, 2).entries()]).toEqual([
+      ["env:t2", true],
+      ["env:t3", false],
+    ]);
+    // Unrelated localStorage keys remain untouched while excess prefixed keys are pruned.
+    expect(store.get("unrelated:key")).toBe("keep-me");
+    expect(store.has(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t1`)).toBe(false);
+    expect(store.has(`${DELEGATED_TOGGLE_STORAGE_PREFIX}corrupt`)).toBe(false);
+    expect(readPersistedDelegatedToggles(null).size).toBe(0);
+  });
+
+  it("preserves concurrent interleaved Tab A and Tab B toggles for distinct parents and merges storage events", () => {
+    const { store, storage } = createMemoryStorage();
+
+    let tabAState = readPersistedDelegatedToggles(storage);
+    let tabBState = readPersistedDelegatedToggles(storage);
+
+    expect(
+      writePersistedDelegatedToggle({
+        parentKey: "env:tab-a",
+        expanded: false,
+        storage,
+        nowMs: 100,
+      }),
+    ).toBe(true);
+    tabAState = updateSidebarDelegatedToggleMap(tabAState, "env:tab-a", false);
+
+    expect(
+      writePersistedDelegatedToggle({
+        parentKey: "env:tab-b",
+        expanded: false,
+        storage,
+        nowMs: 200,
+      }),
+    ).toBe(true);
+    tabBState = updateSidebarDelegatedToggleMap(tabBState, "env:tab-b", false);
+
+    expect([...tabAState.entries()]).toEqual([["env:tab-a", false]]);
+    expect([...tabBState.entries()]).toEqual([["env:tab-b", false]]);
+    expect([...readPersistedDelegatedToggles(storage).entries()]).toEqual([
+      ["env:tab-a", false],
+      ["env:tab-b", false],
+    ]);
+
+    // Merging Tab B's storage event into Tab A preserves Tab A's existing (even unsaved) keys.
+    const tabAMerged = applyDelegatedToggleStorageEvent({
+      current: new Map([...tabAState.entries(), ["env:unsaved-local", true]]),
+      key: `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:tab-b`,
+      newValue: store.get(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:tab-b`) ?? null,
+      storage,
+    });
+    expect([...tabAMerged.entries()]).toEqual([
+      ["env:tab-a", false],
+      ["env:unsaved-local", true],
+      ["env:tab-b", false],
+    ]);
+
+    // A delayed removal or stale value event cannot overwrite a freshly written value in storage.
+    const staleRemovalResult = applyDelegatedToggleStorageEvent({
+      current: tabAMerged,
+      key: `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:tab-b`,
+      newValue: null,
+      storage,
+    });
+    expect(staleRemovalResult.get("env:tab-b")).toBe(false);
+
+    // Clearing storage clears the map; unrelated keys leave state unchanged.
+    expect(
+      applyDelegatedToggleStorageEvent({
+        current: tabAMerged,
+        key: "unrelated:key",
+        newValue: "1",
+        storage,
+      }),
+    ).toBe(tabAMerged);
+    store.clear();
+    expect(
+      applyDelegatedToggleStorageEvent({
+        current: tabAMerged,
+        key: null,
+        newValue: null,
+        storage,
+      }).size,
+    ).toBe(0);
+  });
+
+  it("skips a pruning candidate if its raw value changed concurrently (even with equal or skewed timestamp)", () => {
+    const { store, storage } = createMemoryStorage();
+    store.set(
+      `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t1`,
+      JSON.stringify({ expanded: false, updatedAt: 100 }),
+    );
+    store.set(
+      `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t2`,
+      JSON.stringify({ expanded: false, updatedAt: 200 }),
+    );
+
+    // Simulate Tab B flipping env:t1 with a skewed earlier timestamp right before prune removal.
+    let t1Reads = 0;
+    const racingStorage: DelegatedToggleStorage = {
+      get length() {
+        return storage.length;
+      },
+      key: (index) => storage.key(index),
+      getItem: (key) => {
+        if (key === `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t1`) {
+          t1Reads += 1;
+          if (t1Reads === 2) {
+            store.set(key, JSON.stringify({ expanded: true, updatedAt: 90 }));
+          }
+        }
+        return storage.getItem(key);
+      },
+      setItem: (key, value) => storage.setItem(key, value),
+      removeItem: (key) => storage.removeItem(key),
+    };
+
+    expect(
+      writePersistedDelegatedToggle({
+        parentKey: "env:t3",
+        expanded: false,
+        storage: racingStorage,
+        maxEntries: 2,
+        nowMs: 300,
+      }),
+    ).toBe(true);
+
+    // Concurrently modified env:t1 survives despite skewed timestamp; env:t2 is pruned instead.
+    expect(store.has(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t1`)).toBe(true);
+    expect(store.has(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t2`)).toBe(false);
+    expect(store.has(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t3`)).toBe(true);
+    expect([...readPersistedDelegatedToggles(storage, 2).entries()]).toEqual([
+      ["env:t1", true],
+      ["env:t3", false],
+    ]);
+  });
+
+  it("preserves unsaved in-memory overrides on quota errors and shields them from delayed storage events", () => {
+    const { store, storage } = createMemoryStorage();
+    store.set(
+      `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:preexisting`,
+      JSON.stringify({ expanded: false, updatedAt: 50 }),
+    );
+    store.set(
+      `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:a`,
+      JSON.stringify({ expanded: true, updatedAt: 60 }),
+    );
+    let failWrites = true;
+    const quotaStorage: DelegatedToggleStorage = {
+      get length() {
+        return storage.length;
+      },
+      key: (index) => storage.key(index),
+      getItem: (key) => storage.getItem(key),
+      setItem: (key, value) => {
+        if (failWrites) throw new Error("QuotaExceededError");
+        storage.setItem(key, value);
+      },
+      removeItem: (key) => {
+        if (failWrites) throw new Error("QuotaExceededError");
+        storage.removeItem(key);
+      },
+    };
+
+    const unsavedKeys = new Set<string>();
+    let state = readPersistedDelegatedToggles(quotaStorage);
+
+    const applyLocalToggle = (parentKey: string, expanded: boolean, nowMs: number) => {
+      const persisted = writePersistedDelegatedToggle({
+        parentKey,
+        expanded,
+        storage: quotaStorage,
+        nowMs,
+      });
+      if (persisted) unsavedKeys.delete(parentKey);
+      else unsavedKeys.add(parentKey);
+      state = updateSidebarDelegatedToggleMap(state, parentKey, expanded);
+    };
+
+    applyLocalToggle("env:a", false, 100);
+    applyLocalToggle("env:b", true, 200);
+    expect([...unsavedKeys]).toEqual(["env:a", "env:b"]);
+    expect([...state.entries()]).toEqual([
+      ["env:preexisting", false],
+      ["env:a", false],
+      ["env:b", true],
+    ]);
+
+    // A delayed storage event for env:a cannot revert the unsaved local override (false -> true).
+    state = applyDelegatedToggleStorageEvent({
+      current: state,
+      key: `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:a`,
+      newValue: store.get(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:a`) ?? null,
+      storage: quotaStorage,
+      unsavedKeys,
+    });
+    expect(state.get("env:a")).toBe(false);
+
+    // Even a delayed clear() event preserves unsaved local overrides.
+    store.clear();
+    state = applyDelegatedToggleStorageEvent({
+      current: state,
+      key: null,
+      newValue: null,
+      storage: quotaStorage,
+      unsavedKeys,
+    });
+    expect([...state.entries()]).toEqual([
+      ["env:a", false],
+      ["env:b", true],
+    ]);
+
+    // Once a later write succeeds for env:a, it leaves unsavedKeys and accepts future storage events.
+    failWrites = false;
+    applyLocalToggle("env:a", false, 300);
+    expect(unsavedKeys.has("env:a")).toBe(false);
+    store.set(
+      `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:a`,
+      JSON.stringify({ expanded: true, updatedAt: 400 }),
+    );
+    state = applyDelegatedToggleStorageEvent({
+      current: state,
+      key: `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:a`,
+      newValue: store.get(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:a`) ?? null,
+      storage: quotaStorage,
+      unsavedKeys,
+    });
+    expect(state.get("env:a")).toBe(true);
   });
 });
