@@ -1203,6 +1203,7 @@ describe("persisted delegated toggle state", () => {
       current: new Map([...tabAAfter.entries(), ["env:unsaved-local", true]]),
       key: `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:tab-b`,
       newValue: store.get(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:tab-b`) ?? null,
+      storage,
     });
     expect([...tabAMerged.entries()]).toEqual([
       ["env:tab-a", false],
@@ -1210,28 +1211,100 @@ describe("persisted delegated toggle state", () => {
       ["env:tab-b", false],
     ]);
 
+    // A delayed removal or stale value event cannot overwrite a freshly written value in storage.
+    const staleRemovalResult = applyDelegatedToggleStorageEvent({
+      current: tabAMerged,
+      key: `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:tab-b`,
+      newValue: null,
+      storage,
+    });
+    expect(staleRemovalResult.get("env:tab-b")).toBe(false);
+
     // Clearing storage clears the map; unrelated keys leave state unchanged.
     expect(
       applyDelegatedToggleStorageEvent({
         current: tabAMerged,
         key: "unrelated:key",
         newValue: "1",
+        storage,
       }),
     ).toBe(tabAMerged);
+    store.clear();
     expect(
       applyDelegatedToggleStorageEvent({
         current: tabAMerged,
         key: null,
         newValue: null,
+        storage,
       }).size,
     ).toBe(0);
   });
 
-  it("preserves all unsaved in-memory overrides when localStorage throws quota errors", () => {
+  it("skips a pruning candidate if another tab concurrently refreshed it", () => {
+    const { store, storage } = createMemoryStorage();
+    store.set(
+      `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t1`,
+      JSON.stringify({ expanded: false, updatedAt: 100 }),
+    );
+    store.set(
+      `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t2`,
+      JSON.stringify({ expanded: false, updatedAt: 200 }),
+    );
+
+    // Simulate Tab B refreshing env:t1 right after Tab A scanned it as the oldest candidate.
+    let t1Reads = 0;
+    const racingStorage: DelegatedToggleStorage = {
+      get length() {
+        return storage.length;
+      },
+      key: (index) => storage.key(index),
+      getItem: (key) => {
+        if (key === `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t1`) {
+          t1Reads += 1;
+          if (t1Reads === 2) {
+            store.set(key, JSON.stringify({ expanded: true, updatedAt: 999 }));
+          }
+        }
+        return storage.getItem(key);
+      },
+      setItem: (key, value) => storage.setItem(key, value),
+      removeItem: (key) => storage.removeItem(key),
+    };
+
+    persistDelegatedToggleChange({
+      current: new Map([
+        ["env:t1", false],
+        ["env:t2", false],
+      ]),
+      parentKey: "env:t3",
+      expanded: false,
+      storage: racingStorage,
+      maxEntries: 2,
+      nowMs: 300,
+    });
+
+    // Concurrently refreshed env:t1 survives; env:t2 is pruned instead to stay within maxEntries.
+    expect(store.has(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t1`)).toBe(true);
+    expect(store.has(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t2`)).toBe(false);
+    expect(store.has(`${DELEGATED_TOGGLE_STORAGE_PREFIX}env:t3`)).toBe(true);
+    expect([...readPersistedDelegatedToggles(storage, 2).entries()]).toEqual([
+      ["env:t3", false],
+      ["env:t1", true],
+    ]);
+  });
+
+  it("preserves all unsaved in-memory overrides when localStorage throws quota errors with pre-existing readable records", () => {
+    const { store, storage } = createMemoryStorage();
+    store.set(
+      `${DELEGATED_TOGGLE_STORAGE_PREFIX}env:preexisting`,
+      JSON.stringify({ expanded: false, updatedAt: 50 }),
+    );
     const quotaStorage: DelegatedToggleStorage = {
-      length: 0,
-      key: () => null,
-      getItem: () => null,
+      get length() {
+        return storage.length;
+      },
+      key: (index) => storage.key(index),
+      getItem: (key) => storage.getItem(key),
       setItem: () => {
         throw new Error("QuotaExceededError");
       },
@@ -1240,8 +1313,9 @@ describe("persisted delegated toggle state", () => {
       },
     };
 
+    const initial = readPersistedDelegatedToggles(quotaStorage);
     const afterA = persistDelegatedToggleChange({
-      current: new Map(),
+      current: initial,
       parentKey: "env:a",
       expanded: false,
       storage: quotaStorage,
@@ -1256,6 +1330,7 @@ describe("persisted delegated toggle state", () => {
     });
 
     expect([...afterB.entries()]).toEqual([
+      ["env:preexisting", false],
       ["env:a", false],
       ["env:b", true],
     ]);

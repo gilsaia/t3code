@@ -90,7 +90,6 @@ import {
   resolveParentDelegatedPresentation,
   updateKnownDelegatedSnapshot,
   updateRenderedDelegatedLayout,
-  updateSidebarDelegatedToggleMap,
   type AuthoritativeDelegatedSnapshot,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
@@ -235,6 +234,7 @@ import {
   isSidebarNestedLinkClick,
   isTrailingDoubleClick,
   orderItemsByPreferredIds,
+  persistDelegatedToggleChange,
   planSidebarGroupMove,
   planSidebarThreadDrop,
   readPersistedDelegatedToggles,
@@ -251,7 +251,6 @@ import {
   useSnoozeWakeClock,
   threadShortcutContext,
   useThreadJumpHintsVisible,
-  writePersistedDelegatedToggle,
   type SidebarListItem,
   type SidebarSection,
 } from "./Sidebar.logic";
@@ -1345,14 +1344,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   >(() => new Map());
   const handleToggleDelegated = useStableCallback(
     (parentKey: string, currentlyExpanded: boolean) => {
-      const nextExpanded = !currentlyExpanded;
-      writePersistedDelegatedToggle({
+      const next = persistDelegatedToggleChange({
+        current: delegatedToggleByKey,
         parentKey,
-        expanded: nextExpanded,
+        expanded: !currentlyExpanded,
       });
-      setDelegatedToggleByKey((current) =>
-        updateSidebarDelegatedToggleMap(current, parentKey, nextExpanded),
-      );
+      setDelegatedToggleByKey(next);
     },
   );
   const handleDelegatedLayoutChange = useStableCallback(
